@@ -74,9 +74,23 @@ object StreamingShuffleManager extends Logging {
       errorClass = "STREAMING_SHUFFLE_UNEXPECTED_MESSAGE_TYPE",
       messageParameters = Map("messageType" -> messageType.toString))
   }
+
+  def streamingShuffleWriterConnectionTimeout(
+      shuffleId: Int,
+      writerId: Int,
+      readerId: Int,
+      timeoutMs: Long): RuntimeException = {
+    new SparkRuntimeException(
+      errorClass = "STREAMING_SHUFFLE_WRITER_CONNECTION_TIMEOUT",
+      messageParameters = Map(
+        "shuffleId" -> shuffleId.toString,
+        "writerId" -> writerId.toString,
+        "readerId" -> readerId.toString,
+        "timeoutMs" -> timeoutMs.toString))
+  }
 }
 
-private[spark] class StreamingShuffleManager extends ShuffleManager with Logging {
+private[spark] class StreamingShuffleManager extends PipelinedShuffleManager with Logging {
 
   logInfo(log"Using StreamingShuffleManager")
 
@@ -91,14 +105,14 @@ private[spark] class StreamingShuffleManager extends ShuffleManager with Logging
       mapId: Long,
       context: TaskContext,
       metrics: ShuffleWriteMetricsReporter): ShuffleWriter[K, V] = {
-    // Implementation is added in a follow-up commit that introduces StreamingShuffleWriter.
-    throw new UnsupportedOperationException(
-      "StreamingShuffleManager.getWriter is not yet implemented")
+    val streamingShuffleHandle = handle.asInstanceOf[StreamingShuffleHandle[K, V, _]]
+    new StreamingShuffleWriter[K, V](streamingShuffleHandle, mapId, context)
   }
 
   /**
-   * For the streaming shuffle, the startMapIndex, endMapIndex, startPartition, and endPartition
-   * arguments are not relevant.
+   * For the streaming shuffle, startMapIndex and endMapIndex are not relevant because a reader
+   * reads from all writers, and the range of reduce partitions must be exactly one partition,
+   * startPartition. That partition can differ from the reduce task's partition.
    */
   override def getReader[K, C](
       handle: ShuffleHandle,
@@ -108,22 +122,21 @@ private[spark] class StreamingShuffleManager extends ShuffleManager with Logging
       endPartition: Int,
       context: TaskContext,
       metrics: ShuffleReadMetricsReporter): ShuffleReader[K, C] = {
-    // Implementation is added in a follow-up commit that introduces StreamingShuffleReader.
-    throw new UnsupportedOperationException(
-      "StreamingShuffleManager.getReader is not yet implemented")
+    if (endPartition != startPartition + 1) {
+      throw SparkException.internalError(
+        s"Streaming shuffle ${handle.shuffleId} must be read one reduce partition at a time, " +
+          s"but got reduce partitions [$startPartition, $endPartition)")
+    }
+    val streamingShuffleHandle = handle.asInstanceOf[StreamingShuffleHandle[K, _, C]]
+    new StreamingShuffleReader[K, C](
+      streamingShuffleHandle, context, reducePartitionId = startPartition)
   }
 
   override def unregisterShuffle(shuffleId: Int): Boolean = {
     // No manager-side state to release here: the driver's StreamingShuffleOutputTracker is
-    // unregistered in BlockManagerStorageEndpoint's RemoveShuffle handler, and per-task writer
-    // and reader resources are released via task completion listeners.
+    // unregistered in ContextCleaner.doCleanupShuffle (its state is driver-only), and per-task
+    // writer and reader resources are released via task completion listeners.
     true
-  }
-
-  override def shuffleBlockResolver: ShuffleBlockResolver = {
-    // don't need to support this for the streaming shuffle implementation
-    // since block manager is not used
-    throw new UnsupportedOperationException()
   }
 
   override def stop(): Unit = {}

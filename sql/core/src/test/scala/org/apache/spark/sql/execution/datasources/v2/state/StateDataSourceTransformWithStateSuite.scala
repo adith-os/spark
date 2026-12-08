@@ -28,9 +28,9 @@ import org.apache.spark.sql.execution.streaming.runtime.{MemoryStream, Streaming
 import org.apache.spark.sql.execution.streaming.state.{AlsoTestWithEncodingTypes, AlsoTestWithRocksDBFeatures, EnableStateStoreRowChecksum, RocksDBFileManager, RocksDBStateStoreProvider, TestClass}
 import org.apache.spark.sql.functions.{col, explode, timestamp_seconds}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.streaming.{InputMapRow, ListState, MapInputEvent, MapOutputEvent, MapStateTTLProcessor, MaxEventTimeStatefulProcessor, OutputMode, RunningCountStatefulProcessor, RunningCountStatefulProcessorWithProcTimeTimerUpdates, StatefulProcessor, StateStoreMetricsTest, TestMapStateProcessor, TimeMode, TimerValues, TransformWithStateSuiteUtils, Trigger, TTLConfig, ValueState}
+import org.apache.spark.sql.streaming.{InputMapRow, ListState, MapInputEvent, MapOutputEvent, MapStateTTLProcessor, MaxEventTimeStatefulProcessor, OutputMode, RunningCountStatefulProcessor, RunningCountStatefulProcessorWithProcTimeTimerUpdates, StatefulProcessor, TestMapStateProcessor, TimeMode, TimerValues, TransformWithStateSuiteUtils, Trigger, TTLConfig, ValueState}
 import org.apache.spark.sql.streaming.util.StreamManualClock
-import org.apache.spark.tags.{ExtendedSQLTest, SlowSQLTest}
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.util.Utils
 
 /** Stateful processor of single value state var with non-primitive type */
@@ -102,6 +102,30 @@ class SessionGroupsStatefulProcessor extends
   }
 }
 
+class SessionGroupsPutAndAppendListProcessor extends
+  StatefulProcessor[String, (String, String), String] {
+  @transient private var _groupsList: ListState[String] = _
+
+  override def init(
+      outputMode: OutputMode,
+      timeMode: TimeMode): Unit = {
+    _groupsList = getHandle.getListState("groupsList", Encoders.STRING, TTLConfig.NONE)
+  }
+
+  override def handleInputRows(
+      key: String,
+      inputRows: Iterator[(String, String)],
+      timerValues: TimerValues): Iterator[String] = {
+    val groups = inputRows.map(_._2).toArray.sorted
+    if (_groupsList.exists()) {
+      _groupsList.appendList(groups)
+    } else {
+      _groupsList.put(groups)
+    }
+    Iterator.empty
+  }
+}
+
 class SessionGroupsStatefulProcessorWithTTL extends
   StatefulProcessor[String, (String, String), String] {
   @transient private var _groupsListWithTTL: ListState[String] = _
@@ -127,8 +151,8 @@ class SessionGroupsStatefulProcessorWithTTL extends
 /**
  * Test suite to verify integration of state data source reader with the transformWithState operator
  */
-@SlowSQLTest
-class StateDataSourceTransformWithStateSuite extends StateStoreMetricsTest
+@DataSourceV2Test
+class StateDataSourceTransformWithStateSuite extends StateDataSourceTestBase
   with AlsoTestWithEncodingTypes with AlsoTestWithRocksDBFeatures {
 
   import testImplicits._
@@ -471,6 +495,52 @@ class StateDataSourceTransformWithStateSuite extends StateStoreMetricsTest
             Row("append", "session1", "group4", 0),
             Row("append", "session2", "group1", 0),
             Row("append", "session3", "group7", 3)))
+      }
+    }
+  }
+
+  Seq(1, 2).foreach { mergeOperatorVersion =>
+    testWithChangelogCheckpointingEnabled("state data source cdf integration - list state " +
+      s"put and appendList (mergeOperatorVersion = $mergeOperatorVersion)") {
+      withTempDir { tempDir =>
+        withSQLConf(SQLConf.STATE_STORE_ROCKSDB_MERGE_OPERATOR_VERSION.key ->
+          mergeOperatorVersion.toString) {
+          val inputData = MemoryStream[(String, String)]
+          val result = inputData.toDS()
+            .groupByKey(x => x._1)
+            .transformWithState(new SessionGroupsPutAndAppendListProcessor(),
+              TimeMode.None(),
+              OutputMode.Update())
+
+          testStream(result, OutputMode.Update())(
+            StartStream(checkpointLocation = tempDir.getAbsolutePath),
+            AddData(inputData, ("session1", "group1"), ("session1", "group2"),
+              ("session2", "group3")),
+            CheckNewAnswer(),
+            AddData(inputData, ("session1", "group3"), ("session1", "group4"),
+              ("session2", "group5"), ("session2", "group6")),
+            CheckNewAnswer(),
+            StopStream
+          )
+
+          val changeFeedDf = spark.read
+            .format("statestore")
+            .option(StateSourceOptions.PATH, tempDir.getAbsolutePath)
+            .option(StateSourceOptions.STATE_VAR_NAME, "groupsList")
+            .option(StateSourceOptions.READ_CHANGE_FEED, true)
+            .option(StateSourceOptions.CHANGE_START_BATCH_ID, 0)
+            .load()
+            .selectExpr("batch_id", "change_type", "key.value", "list_element.value")
+
+          checkAnswer(changeFeedDf,
+            Seq(Row(0L, "update", "session1", "group1"),
+              Row(0L, "append", "session1", "group2"),
+              Row(0L, "update", "session2", "group3"),
+              Row(1L, "append", "session1", "group3"),
+              Row(1L, "append", "session1", "group4"),
+              Row(1L, "append", "session2", "group5"),
+              Row(1L, "append", "session2", "group6")))
+        }
       }
     }
   }
@@ -1134,12 +1204,15 @@ class StateDataSourceTransformWithStateSuite extends StateStoreMetricsTest
       } else {
         dfsRootDir.getAbsolutePath + "/3.changelog"
       }
-      Utils.deleteRecursively(new File(changelogFilePath))
+      withWritableCheckpoint {
+        Utils.deleteRecursively(new File(changelogFilePath))
 
-      // Write the retained entry back to the changelog
-      val changelogWriter = fileManager.getChangeLogWriter(3, false, checkpointUniqueId, lineage)
-      changelogWriter.put(retainEntry._2, retainEntry._3)
-      changelogWriter.commit()
+        // Write the retained entry back to the changelog
+        val changelogWriter = fileManager.getChangeLogWriter(
+          3, false, checkpointUniqueId, lineage)
+        changelogWriter.put(retainEntry._2, retainEntry._3)
+        changelogWriter.commit()
+      }
 
       // Ensure that we have only one entry in the changelog for version 3
       // For this test - key 9 is retained and key 12 is deleted
@@ -1199,9 +1272,68 @@ class StateDataSourceTransformWithStateSuite extends StateStoreMetricsTest
       }
     }
   }
+
+  /**
+   * Recursively removes write permission from a directory tree, simulating a
+   * read-only filesystem (e.g. a read-only cloud object store with only READ permission).
+   */
+  private def makeReadOnly(dir: java.io.File): Unit = {
+    if (dir.isDirectory) {
+      dir.listFiles().foreach(makeReadOnly)
+    }
+    dir.setWritable(false)
+  }
+
+  /** Recursively restores write permission to a directory tree. */
+  private def makeWritable(dir: java.io.File): Unit = {
+    dir.setWritable(true)
+    if (dir.isDirectory) {
+      dir.listFiles().foreach(makeWritable)
+    }
+  }
+
+  test("SPARK-57269: TWS state data source read succeeds on read-only checkpoint") {
+    withTempDir { tempDir =>
+      withSQLConf(SQLConf.STATE_STORE_PROVIDER_CLASS.key ->
+        classOf[RocksDBStateStoreProvider].getName,
+        SQLConf.SHUFFLE_PARTITIONS.key ->
+          TransformWithStateSuiteUtils.NUM_SHUFFLE_PARTITIONS.toString) {
+        val checkpointPath = tempDir.getAbsolutePath
+        val inputData = MemoryStream[String]
+        val result = inputData.toDS()
+          .groupByKey(x => x)
+          .transformWithState(new RunningCountStatefulProcessor(),
+            TimeMode.None(),
+            OutputMode.Update())
+
+        testStream(result, OutputMode.Update())(
+          StartStream(checkpointLocation = checkpointPath),
+          AddData(inputData, "a"),
+          AddData(inputData, "b"),
+          ProcessAllAvailable(),
+          StopStream
+        )
+
+        val stateDir = new java.io.File(tempDir, "state")
+        assert(stateDir.exists(), "State directory should exist after running the query")
+        makeReadOnly(stateDir)
+
+        try {
+          val df = spark.read
+            .format("statestore")
+            .option(StateSourceOptions.PATH, checkpointPath)
+            .option(StateSourceOptions.STATE_VAR_NAME, "countState")
+            .load()
+          assert(df.collect().length > 0)
+        } finally {
+          makeWritable(stateDir)
+        }
+      }
+    }
+  }
 }
 
-@ExtendedSQLTest
+@DataSourceV2Test
 class StateDataSourceTransformWithStateSuiteCheckpointV2 extends
   StateDataSourceTransformWithStateSuite {
 
@@ -1214,6 +1346,6 @@ class StateDataSourceTransformWithStateSuiteCheckpointV2 extends
 /**
  * Test suite that runs all StateDataSourceTransformWithStateSuite tests with row checksum enabled.
  */
-@ExtendedSQLTest
+@DataSourceV2Test
 class StateDataSourceTransformWithStateSuiteWithRowChecksum
   extends StateDataSourceTransformWithStateSuite with EnableStateStoreRowChecksum

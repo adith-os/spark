@@ -20,7 +20,7 @@ package org.apache.spark.sql.connector
 import java.sql.Timestamp
 import java.time.{Duration, LocalDate, Period}
 import java.util
-import java.util.Locale
+import java.util.{Locale, TimeZone}
 
 import scala.concurrent.duration.MICROSECONDS
 import scala.jdk.CollectionConverters._
@@ -32,25 +32,27 @@ import org.apache.spark.sql.catalyst.{InternalRow, QualifiedTableName, TableIden
 import org.apache.spark.sql.catalyst.CurrentUserContext.CURRENT_USER
 import org.apache.spark.sql.catalyst.analysis.{CannotReplaceMissingTableException, NoSuchNamespaceException, TableAlreadyExistsException}
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, CatalogUtils}
+import org.apache.spark.sql.catalyst.expressions.{DynamicPruning, GetStructField}
 import org.apache.spark.sql.catalyst.parser.ParseException
-import org.apache.spark.sql.catalyst.plans.logical.ColumnStat
+import org.apache.spark.sql.catalyst.plans.logical.{AlterColumns, ColumnStat}
 import org.apache.spark.sql.catalyst.statsEstimation.StatsEstimationTestBase
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
 import org.apache.spark.sql.connector.catalog.{Column => ColumnV2, _}
 import org.apache.spark.sql.connector.catalog.CatalogManager.SESSION_CATALOG_NAME
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.withDefaultOwnership
-import org.apache.spark.sql.connector.expressions.{LiteralValue, Transform}
+import org.apache.spark.sql.connector.expressions.{Cast => V2Cast, Extract => V2Extract, LiteralValue, Transform}
 import org.apache.spark.sql.errors.QueryErrorsBase
-import org.apache.spark.sql.execution.FilterExec
+import org.apache.spark.sql.execution.{CommandExecutionMode, FilterExec}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryRelation
 import org.apache.spark.sql.execution.datasources.{HadoopFsRelation, LogicalRelationWithTable}
-import org.apache.spark.sql.execution.datasources.v2.DataSourceV2ScanRelation
+import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.internal.SQLConf.{PARTITION_OVERWRITE_MODE, PartitionOverwriteMode, V2_SESSION_CATALOG_IMPLEMENTATION}
 import org.apache.spark.sql.sources.SimpleScanSource
-import org.apache.spark.sql.types.{IntegerType, LongType, StringType, StructField, StructType}
+import org.apache.spark.sql.types.{ArrayType, CharType, IntegerType, LongType, StringType, StructField, StructType, VarcharType}
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.unsafe.types.UTF8String
 
 abstract class DataSourceV2SQLSuite
@@ -139,6 +141,153 @@ abstract class DataSourceV2SQLSuite
     }
   }
 
+  test("nested partition source column receives a DPP runtime filter") {
+    val fact = s"${catalogAndNamespace}fact_nested_runtime_filter"
+    val dim = s"${catalogAndNamespace}dim_nested_runtime_filter"
+    withTable(fact, dim) {
+      sql(s"CREATE TABLE $fact " +
+        "(id INT, derives STRUCT<toStr: STRING, other: STRING>) USING " +
+        s"$v2Format PARTITIONED BY (derives.toStr)")
+      sql(s"INSERT INTO $fact VALUES " +
+        "(1, named_struct('toStr', 'AA', 'other', 'a')), " +
+        "(2, named_struct('toStr', 'BB', 'other', 'b')), " +
+        "(3, named_struct('toStr', 'CC', 'other', 'c'))")
+      sql(s"CREATE TABLE $dim (value STRING, selected INT) USING $v2Format")
+      sql(s"INSERT INTO $dim VALUES ('AA', 0), ('BB', 1)")
+
+      withSQLConf(
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_FALLBACK_FILTER_RATIO.key -> "10") {
+        val df = sql(
+          s"""SELECT f.id FROM $fact f JOIN $dim d
+             |ON f.derives.toStr = d.value WHERE d.selected = 1""".stripMargin)
+        checkAnswer(df, Row(2))
+
+        val batchScans = collect(df.queryExecution.executedPlan) {
+          case b: BatchScanExec if b.runtimeFilters.nonEmpty => b
+        }
+        assert(batchScans.nonEmpty,
+          s"expected a scan with runtime filters, got ${df.queryExecution}")
+        val batchScan = batchScans.head
+        assert(batchScan.runtimeFilters.exists(_.exists(_.isInstanceOf[GetStructField])),
+          s"expected a runtime filter on derives.toStr, got ${batchScan.runtimeFilters}")
+        assert(batchScan.partitions.size === 3)
+        assert(batchScan.filteredPartitions.flatten.size === 1,
+          s"expected 1 partition after pruning, got ${batchScan.filteredPartitions.flatten.size}")
+      }
+    }
+  }
+
+  test("transformed nested partition source does not receive a DPP runtime filter") {
+    val fact = s"${catalogAndNamespace}fact_transformed_nested_runtime_filter"
+    val dim = s"${catalogAndNamespace}dim_transformed_nested_runtime_filter"
+    withTable(fact, dim) {
+      sql(s"CREATE TABLE $fact " +
+        "(id INT, derives STRUCT<toStr: STRING, other: STRING>) USING " +
+        s"$v2Format PARTITIONED BY (truncate(derives.toStr, 1))")
+      sql(s"INSERT INTO $fact VALUES " +
+        "(1, named_struct('toStr', 'AA', 'other', 'a')), " +
+        "(2, named_struct('toStr', 'BB', 'other', 'b')), " +
+        "(3, named_struct('toStr', 'CC', 'other', 'c'))")
+      sql(s"CREATE TABLE $dim (value STRING, selected INT) USING $v2Format")
+      sql(s"INSERT INTO $dim VALUES ('AA', 0), ('BB', 1)")
+
+      withSQLConf(
+        SQLConf.DYNAMIC_PARTITION_PRUNING_ENABLED.key -> "true",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_REUSE_BROADCAST_ONLY.key -> "false",
+        SQLConf.DYNAMIC_PARTITION_PRUNING_FALLBACK_FILTER_RATIO.key -> "10") {
+        val df = sql(
+          s"""SELECT f.id FROM $fact f JOIN $dim d
+             |ON f.derives.toStr = d.value WHERE d.selected = 1""".stripMargin)
+        checkAnswer(df, Row(2))
+
+        val factScan = collect(df.queryExecution.executedPlan) {
+          case b: BatchScanExec if b.output.exists(_.name == "derives") => b
+        }.head
+        assert(factScan.runtimeFilters.isEmpty,
+          s"expected no runtime filters on a transform source, got ${factScan.runtimeFilters}")
+        assert(factScan.partitions.size === 3)
+        assert(factScan.filteredPartitions.flatten.size === 3)
+      }
+    }
+  }
+
+  test("filter on transformed partition source remains post-scan") {
+    val table = s"${catalogAndNamespace}transformed_source_filter"
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, part DATE) USING $v2Format " +
+        "PARTITIONED BY (days(part))")
+      sql(s"INSERT INTO $table VALUES " +
+        "(1, DATE '2026-08-01'), (2, DATE '2026-08-02'), (3, DATE '2026-08-03')")
+
+      val df = sql(s"SELECT * FROM $table WHERE " +
+        "part IN (DATE '2026-08-01', DATE '2026-08-03')")
+      checkAnswer(df, Seq(
+        Row(1, java.sql.Date.valueOf("2026-08-01")),
+        Row(3, java.sql.Date.valueOf("2026-08-03"))))
+
+      val scan = collect(df.queryExecution.executedPlan) { case b: BatchScanExec => b }.head
+      assert(scan.partitions.size === 3)
+      assert(scan.filteredPartitions.flatten.size === 3)
+    }
+  }
+
+  test("SPARK-61512: REPLACE WHERE with a condition on a CHAR column") {
+    val t = s"${catalogAndNamespace}tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, dep char(8)) USING foo PARTITIONED BY (dep)")
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $t VALUES (1L, 'hr')")
+      }
+      // a read pads the values stored without padding, so the source must not delete them by
+      // comparing the stored values with the padded literal, which would not match
+      checkError(
+        exception = intercept[SparkException] {
+          sql(s"INSERT INTO $t REPLACE WHERE dep = 'hr' VALUES (2L, 'hr')")
+        },
+        condition = "_LEGACY_ERROR_TEMP_2245",
+        parameters = Map("table" -> ".*"),
+        matchPVals = true)
+      checkAnswer(spark.table(t), Row(1L, "hr      "))
+    }
+  }
+
+  test("SPARK-61512: REPLACE WHERE with a CHAR condition under the legacy config") {
+    val t = s"${catalogAndNamespace}tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, dep char(8)) USING foo PARTITIONED BY (dep)")
+      sql(s"INSERT INTO $t VALUES (1L, 'hr')")
+      // the source accepts neither the padding nor, with V1 filters, the IN that replaces it,
+      // even if the values are stored with padding
+      checkError(
+        exception = intercept[SparkException] {
+          sql(s"INSERT INTO $t REPLACE WHERE dep = 'hr' VALUES (2L, 'hr')")
+        },
+        condition = "_LEGACY_ERROR_TEMP_2245",
+        parameters = Map("table" -> ".*"),
+        matchPVals = true)
+      // the source compares the stored values with the padded literal, as before
+      withSQLConf(SQLConf.LEGACY_NO_CHAR_PADDING_IN_OVERWRITE_CONDITION.key -> "true") {
+        sql(s"INSERT INTO $t REPLACE WHERE dep = 'hr' VALUES (2L, 'hr')")
+      }
+      checkAnswer(spark.table(t), Row(2L, "hr      "))
+    }
+  }
+
+  test("SPARK-61512: static partition overwrite on a CHAR column under standard semantics") {
+    val t = s"${catalogAndNamespace}tbl"
+    withSQLConf(SQLConf.CHAR_VARCHAR_STANDARD_SEMANTICS.key -> "true") {
+      withTable(t) {
+        sql(s"CREATE TABLE $t (id bigint, dep char(8)) USING foo PARTITIONED BY (dep)")
+        sql(s"INSERT INTO $t VALUES (1L, 'hr')")
+        // the read-side check of the column has no source filter, so it is not applied
+        sql(s"INSERT OVERWRITE $t PARTITION (dep = 'hr') VALUES (2L)")
+        checkAnswer(spark.table(t), Row(2L, "hr      "))
+      }
+    }
+  }
+
   private def checkExplain(query: String, relationPattern: Regex): Unit = {
     val explain = spark.sql(s"EXPLAIN EXTENDED $query").head().getString(0)
     val relations = explain.split("\n").filter(_.contains("RelationV2"))
@@ -146,6 +295,7 @@ abstract class DataSourceV2SQLSuite
   }
 }
 
+@DataSourceV2Test
 class DataSourceV2SQLSuiteV1Filter
   extends DataSourceV2SQLSuite
   with AlterTableTests
@@ -1431,6 +1581,41 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-61935: insert checks NOT NULL for a Scala UDF with a primitive input") {
+    import testImplicits._
+    val t = "testcat.tbl"
+    withTable(t) {
+      withTempView("source") {
+        withUserDefinedFunction("plus1" -> true) {
+          // the UDF is not nullable, but it returns NULL for NULL input as its input is primitive
+          spark.udf.register("plus1", (x: Int) => x + 1)
+          sql(s"CREATE TABLE $t (id INT NOT NULL, data INT NOT NULL) USING foo")
+          Seq((1, Some(10)), (2, None)).toDF("id", "data").createOrReplaceTempView("source")
+
+          sql(s"INSERT INTO $t SELECT id, plus1(data) FROM source WHERE id = 1")
+          checkAnswer(spark.table(t), Row(1, 11))
+
+          val e = intercept[SparkRuntimeException] {
+            sql(s"INSERT INTO $t SELECT id, plus1(data) FROM source")
+          }
+          assert(e.getCondition == "NOT_NULL_ASSERT_VIOLATION")
+        }
+      }
+    }
+  }
+
+  test("SPARK-62051: insert a VALUES list evaluated at runtime with a nullable cast") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (ts TIMESTAMP_NTZ NOT NULL, r DOUBLE) USING foo")
+      // `rand()` makes the VALUES list evaluated at runtime, and the cast of `current_date()` to
+      // TIMESTAMP_NTZ is nullable
+      sql(s"INSERT INTO $t VALUES (current_date(), rand()), " +
+        "(TIMESTAMP_NTZ'2020-01-01 00:00:00', 1.0D)")
+      checkAnswer(spark.table(t).selectExpr("ts IS NULL"), Row(false) :: Row(false) :: Nil)
+    }
+  }
+
   test("ShowViews: using v1 catalog, db name with multipartIdentifier ('a.b') is not allowed.") {
     checkError(
       exception = analysisException("SHOW VIEWS FROM a.b"),
@@ -1544,7 +1729,8 @@ class DataSourceV2SQLSuiteV1Filter
               exception = intercept[ParseException] {
                 sql(sql1)
               },
-              condition = "_LEGACY_ERROR_TEMP_0032",
+              condition = "DUPLICATE_TABLE_PATH",
+              sqlState = "42613",
               parameters = Map("pathOne" -> "foo", "pathTwo" -> "bar"),
               context = ExpectedContext(
                 fragment = sql1,
@@ -1557,7 +1743,8 @@ class DataSourceV2SQLSuiteV1Filter
               exception = intercept[ParseException] {
                 sql(sql2)
               },
-              condition = "_LEGACY_ERROR_TEMP_0032",
+              condition = "DUPLICATE_TABLE_PATH",
+              sqlState = "42613",
               parameters = Map("pathOne" -> "foo", "pathTwo" -> "bar"),
               context = ExpectedContext(
                 fragment = sql2,
@@ -2138,6 +2325,57 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-61560: column default and generation expression with a time-zone-dependent " +
+      "expression in another session time zone") {
+    // The V2 forms describe the default and the generated value rather than a source evaluation,
+    // so they are kept whatever the session time zone.
+    assert(TimeZone.getDefault.getID == "America/Los_Angeles")
+    val tblName = "my_tab"
+    val t = s"testcat.$tblName"
+    def v2Columns(): Map[String, ColumnV2] = catalog("testcat").asTableCatalog
+      .loadTable(Identifier.of(Array(), tblName)).columns().map(c => c.name -> c).toMap
+    withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "UTC") {
+      Seq("CREATE TABLE", "REPLACE TABLE").foreach { statement =>
+        withTable(t) {
+          if (statement == "REPLACE TABLE") {
+            sql(s"CREATE TABLE $t (a INT) USING foo")
+          }
+          sql(
+            s"""
+               |$statement $t (
+               |  ts TIMESTAMP,
+               |  d DATE DEFAULT CAST(TIMESTAMP '2024-01-01 00:00:00' AS DATE),
+               |  h INT DEFAULT hour(TIMESTAMP '2024-01-01 21:00:00'),
+               |  ts_date DATE GENERATED ALWAYS AS (CAST(ts AS DATE)),
+               |  ts_hour INT GENERATED ALWAYS AS (hour(ts))
+               |) USING foo
+               |""".stripMargin)
+          val columns = v2Columns()
+          assert(columns("d").defaultValue().getExpression.isInstanceOf[V2Cast], statement)
+          assert(columns("h").defaultValue().getExpression.isInstanceOf[V2Extract], statement)
+          assert(columns("ts_date").columnGenerationExpression().getExpression
+            .isInstanceOf[V2Cast], statement)
+          assert(columns("ts_hour").columnGenerationExpression().getExpression
+            .isInstanceOf[V2Extract], statement)
+
+          // The in-memory catalog keeps only the SQL of a default set by ALTER TABLE, so read the
+          // V2 form from the table change the command hands to the catalog.
+          val plan = spark.sessionState.sqlParser.parsePlan(
+            s"ALTER TABLE $t ALTER COLUMN h SET DEFAULT hour(TIMESTAMP '2024-01-01 22:00:00')")
+          val qe = spark.sessionState.executePlan(plan, CommandExecutionMode.SKIP)
+          val newDefault = qe.optimizedPlan.collectFirst {
+            case a: AlterColumns => a.changes.collectFirst {
+              case c: TableChange.UpdateColumnDefaultValue => c.newCurrentDefault()
+            }
+          }.flatten.getOrElse {
+            fail(s"Expected a default value change, but got: ${qe.optimizedPlan}")
+          }
+          assert(newDefault.getExpression.isInstanceOf[V2Extract], statement)
+        }
+      }
+    }
+  }
+
   test("SPARK-48824: Column cannot have both an identity column spec and a default value") {
     val tblName = "my_tab"
     val tableDefinition =
@@ -2217,24 +2455,34 @@ class DataSourceV2SQLSuiteV1Filter
       val schema = new StructType()
         .add("catalog", StringType, nullable = false)
         .add("namespace", StringType, nullable = false)
-      val df = sql("SHOW CURRENT NAMESPACE")
-      val rows = df.collect()
+      Seq("NAMESPACE", "DATABASE", "SCHEMA").foreach { alias =>
+        val df = sql(s"SHOW CURRENT $alias")
+        val rows = df.collect()
 
-      assert(df.schema === schema)
-      assert(rows.length == 1)
-      assert(rows(0).getAs[String](0) === expectedCatalogName)
-      assert(rows(0).getAs[String](1) === expectedNamespace)
+        assert(df.schema === schema)
+        assert(rows.length == 1)
+        assert(rows(0).getAs[String](0) === expectedCatalogName)
+        assert(rows(0).getAs[String](1) === expectedNamespace)
+      }
     }
 
     // Initially, the v2 session catalog is set as a current catalog.
     testShowCurrentNamespace("spark_catalog", "default")
 
-    sql("USE testcat")
-    testShowCurrentNamespace("testcat", "")
+    withNamespace("testcat.ns1.ns2", "testcat.ns1.`inner.ns`") {
+      withCurrentCatalogAndNamespace {
+        sql("SET CATALOG 'testcat'")
+        testShowCurrentNamespace("testcat", "")
 
-    sql("CREATE NAMESPACE testcat.ns1.ns2")
-    sql("USE testcat.ns1.ns2")
-    testShowCurrentNamespace("testcat", "ns1.ns2")
+        sql("CREATE NAMESPACE testcat.ns1.ns2")
+        sql("USE testcat.ns1.ns2")
+        testShowCurrentNamespace("testcat", "ns1.ns2")
+
+        sql("CREATE NAMESPACE testcat.ns1.`inner.ns`")
+        sql("USE testcat.ns1.`inner.ns`")
+        testShowCurrentNamespace("testcat", "ns1.`inner.ns`")
+      }
+    }
   }
 
   test("tableCreation: partition column case insensitive resolution") {
@@ -2587,6 +2835,62 @@ class DataSourceV2SQLSuiteV1Filter
           "table" -> "testcat.ns1.ns2.tbl",
           "filters" -> "[id = 2, id = id]"))
       assert(spark.table(t).count() === 3)
+    }
+  }
+
+  test("SPARK-59962: DeleteFrom: a condition reading a value twice reaches the source inlined") {
+    // BETWEEN reads `id + p` twice. Pre-evaluating it would put a `Project` where the planner
+    // expects the table, so the condition has to reach the source inlined.
+    val t = "testcat.ns1.ns2.tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, data string, p int) USING foo PARTITIONED BY (id, p)")
+      checkError(
+        exception = analysisException(s"DELETE FROM $t WHERE (id + p) BETWEEN 0 AND 4"),
+        condition = "_LEGACY_ERROR_TEMP_1110",
+        parameters = Map(
+          "table" -> "testcat.ns1.ns2.tbl",
+          "filters" -> "[(id + CAST(p AS long)) >= 0, (id + CAST(p AS long)) <= 4]"))
+    }
+  }
+
+  test("SPARK-61560: DeleteFrom: a time-zone-dependent condition in another session time zone") {
+    // The condition has to reach the source, so Spark cannot keep `hour(ts)` to evaluate it in the
+    // session time zone: the DELETE fails and deletes nothing.
+    assert(TimeZone.getDefault.getID == "America/Los_Angeles")
+    val t = s"${catalogAndNamespace}tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, ts timestamp) USING foo")
+      sql(s"INSERT INTO $t VALUES (1L, TIMESTAMP '2024-01-01 21:00:00'), " +
+        "(2L, TIMESTAMP '2024-01-01 22:00:00')")
+      withSQLConf(SQLConf.SESSION_LOCAL_TIMEZONE.key -> "Pacific/Honolulu") {
+        val error = analysisException(s"DELETE FROM $t WHERE hour(ts) = 21")
+        assert(error.getCondition == "_LEGACY_ERROR_TEMP_1109")
+        assert(error.getMessageParameters.get("f").startsWith("(hour(ts"))
+        assert(spark.table(t).count() === 2)
+        // The legacy conf hands the condition to the table, which does not support it.
+        withSQLConf(SQLConf.LEGACY_PUSH_DOWN_DATETIME_IGNORING_TIME_ZONE.key -> "true") {
+          checkError(
+            exception = analysisException(s"DELETE FROM $t WHERE hour(ts) = 21"),
+            condition = "_LEGACY_ERROR_TEMP_1110",
+            parameters = Map("table" -> t, "filters" -> "[EXTRACT(HOUR FROM ts) = 21]"))
+        }
+        assert(spark.table(t).count() === 2)
+      }
+    }
+  }
+
+  test("SPARK-61684: DeleteFrom: a condition on a CHAR column reaches the source as an IN") {
+    val t = "testcat.ns1.ns2.tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, p char(3)) USING foo PARTITIONED BY (id, p) " +
+        s"TBLPROPERTIES ('${InMemoryTable.ACCEPT_IN_FILTER}' = 'true')")
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $t VALUES (1L, 'a'), (2L, 'b')")
+      }
+      sql(s"INSERT INTO $t VALUES (3L, 'a')")
+      // deletes 'a' stored with and without padding, as a read pads both to 'a  '
+      sql(s"DELETE FROM $t WHERE p = 'a'")
+      checkAnswer(spark.table(t), Row(2, "b  "))
     }
   }
 
@@ -3170,6 +3474,386 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-54831: COMMENT ON COLUMN") {
+    spark.conf.set(V2_SESSION_CATALOG_IMPLEMENTATION, "builtin")
+
+    // Session catalog (V1) table.
+    withTable("t") {
+      sql("CREATE TABLE t(k int COMMENT 'original comment', v string) USING json")
+
+      assert(columnComment("t", "k") === Some("original comment"))
+
+      // Update an existing comment.
+      sql("COMMENT ON COLUMN t.k IS 'new comment'")
+      assert(columnComment("t", "k") === Some("new comment"))
+
+      // IS NULL removes the comment entirely, so it becomes genuinely absent (not an empty string).
+      sql("COMMENT ON COLUMN t.k IS NULL")
+      assert(columnComment("t", "k").isEmpty)
+
+      // Setting back to literal 'NULL' must keep the string value.
+      sql("COMMENT ON COLUMN t.k IS 'NULL'")
+      assert(columnComment("t", "k") === Some("NULL"))
+
+      // Empty string sets an empty comment, which is distinct from removing it.
+      sql("COMMENT ON COLUMN t.k IS ''")
+      assert(columnComment("t", "k") === Some(""))
+
+      // Add comment to a column that didn't have one.
+      sql("COMMENT ON COLUMN t.v IS 'comment for v'")
+      assert(columnComment("t", "v") === Some("comment for v"))
+    }
+
+    // V2 non-session catalog table.
+    withTable("testcat.ns1.ns2.t") {
+      sql("CREATE TABLE testcat.ns1.ns2.t(k int COMMENT 'original', v string) USING foo")
+      assert(columnComment("testcat.ns1.ns2.t", "k") === Some("original"))
+
+      sql("COMMENT ON COLUMN testcat.ns1.ns2.t.k IS 'updated comment'")
+      assert(columnComment("testcat.ns1.ns2.t", "k") === Some("updated comment"))
+
+      // IS NULL removes the comment entirely.
+      sql("COMMENT ON COLUMN testcat.ns1.ns2.t.k IS NULL")
+      assert(columnComment("testcat.ns1.ns2.t", "k").isEmpty)
+
+      // IS '' sets an empty comment, which remains present.
+      sql("COMMENT ON COLUMN testcat.ns1.ns2.t.k IS ''")
+      assert(columnComment("testcat.ns1.ns2.t", "k") === Some(""))
+    }
+
+    // COMMENT ON COLUMN with only one identifier part is rejected.
+    val sql1 = "COMMENT ON COLUMN onlyone IS 'x'"
+    checkError(
+      exception = intercept[ParseException](sql(sql1)),
+      condition = "INVALID_SQL_SYNTAX.COMMENT_ON_COLUMN_INCORRECT_IDENTIFIER",
+      parameters = Map.empty,
+      context = ExpectedContext(fragment = sql1, start = 0, stop = sql1.length - 1))
+
+    // Unknown column is reported as an UNRESOLVED_COLUMN error.
+    withTable("t2") {
+      sql("CREATE TABLE t2(k int) USING json")
+      val sql2 = "COMMENT ON COLUMN t2.nonexistent IS 'test'"
+      checkError(
+        exception = analysisException(sql2),
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map("objectName" -> "`nonexistent`", "proposal" -> "`k`"),
+        context = ExpectedContext(fragment = sql2, start = 0, stop = sql2.length - 1))
+    }
+
+    // Different qualification levels for the session catalog: table.column and
+    // database.table.column (matching the examples in the
+    // COMMENT_ON_COLUMN_INCORRECT_IDENTIFIER error message).
+    withDatabase("comment_test_db") {
+      sql("CREATE DATABASE comment_test_db")
+      sql("USE comment_test_db")
+      withTable("comment_test_db.qualified_test") {
+        sql("CREATE TABLE qualified_test(x int, y string, z int) USING json")
+
+        // table.column
+        sql("COMMENT ON COLUMN qualified_test.x IS 'with table.column'")
+        assert(columnComment("qualified_test", "x") === Some("with table.column"))
+
+        // database.table.column
+        sql("COMMENT ON COLUMN comment_test_db.qualified_test.y IS 'with db.table.column'")
+        assert(columnComment("qualified_test", "y") === Some("with db.table.column"))
+
+        // catalog.database.table.column
+        sql(
+          "COMMENT ON COLUMN spark_catalog.comment_test_db.qualified_test.z IS " +
+            "'with catalog.db.table.column'")
+        assert(columnComment("qualified_test", "z") === Some("with catalog.db.table.column"))
+      }
+    }
+
+    // catalog.database.table.column against a V2 non-session catalog.
+    withTable("testcat.ns1.ns2.qualified") {
+      sql("CREATE TABLE testcat.ns1.ns2.qualified(c int) USING foo")
+      sql("COMMENT ON COLUMN testcat.ns1.ns2.qualified.c IS 'v2 catalog.db.table.column'")
+      assert(columnComment("testcat.ns1.ns2.qualified", "c") === Some("v2 catalog.db.table.column"))
+    }
+
+    // A view target is rejected: COMMENT ON COLUMN only supports tables.
+    withView("v") {
+      sql("CREATE VIEW v AS SELECT 1 AS c")
+      val sql3 = "COMMENT ON COLUMN v.c IS 'test'"
+      checkError(
+        exception = analysisException(sql3),
+        condition = "EXPECT_TABLE_NOT_VIEW.NO_ALTERNATIVE",
+        parameters = Map(
+          "viewName" -> "`spark_catalog`.`default`.`v`",
+          "operation" -> "COMMENT ON COLUMN"),
+        context = ExpectedContext(fragment = sql3, start = 0, stop = sql3.length - 1))
+    }
+
+    // The single-column `COMMENT ON COLUMN` form cannot address a nested field: the last
+    // identifier part is always taken as the (top-level) column name and everything before it as
+    // the table path. So `t.point.x` is parsed as table `testcat.ns1.ns2.t.point`, column `x`,
+    // and fails to find that table. Nested fields must use the `COMMENT ON TABLE ... COLUMN (...)`
+    // form instead (covered below).
+    withTable("testcat.ns1.ns2.nested") {
+      sql("CREATE TABLE testcat.ns1.ns2.nested(point struct<x: double, y: double>) USING foo")
+      val sql4 = "COMMENT ON COLUMN testcat.ns1.ns2.nested.point.x IS 'x field'"
+      checkError(
+        exception = analysisException(sql4),
+        condition = "TABLE_OR_VIEW_NOT_FOUND",
+        parameters = Map("relationName" -> "`testcat`.`ns1`.`ns2`.`nested`.`point`"),
+        context = ExpectedContext(fragment = sql4, start = 0, stop = sql4.length - 1))
+    }
+  }
+
+  test("SPARK-54831: COMMENT ON TABLE ... COLUMN supports multiple columns and nested fields") {
+    spark.conf.set(V2_SESSION_CATALOG_IMPLEMENTATION, "builtin")
+
+    withTable("testcat.ns1.ns2.t") {
+      sql(
+        "CREATE TABLE testcat.ns1.ns2.t(id int, data string, " +
+          "point struct<x: double, y: double>) USING foo")
+
+      sql(
+        """COMMENT ON TABLE testcat.ns1.ns2.t COLUMN (
+          | id IS 'id col',
+          | data IS 'data col',
+          | point IS 'point col')""".stripMargin)
+
+      assert(columnComment("testcat.ns1.ns2.t", "id") === Some("id col"))
+      assert(columnComment("testcat.ns1.ns2.t", "data") === Some("data col"))
+      assert(columnComment("testcat.ns1.ns2.t", "point") === Some("point col"))
+
+      // Nested fields must be commented in a separate statement because the analyzer rejects
+      // commenting on a parent column and its nested fields in the same command
+      // (NOT_SUPPORTED_CHANGE_SAME_COLUMN).
+      sql(
+        """COMMENT ON TABLE testcat.ns1.ns2.t COLUMN (
+          | point.x IS 'x field',
+          | point.y IS 'y field')""".stripMargin)
+
+      val pointField = spark.table("testcat.ns1.ns2.t").schema("point")
+      val struct = pointField.dataType.asInstanceOf[StructType]
+      assert(struct("x").getComment().contains("x field"))
+      assert(struct("y").getComment().contains("y field"))
+
+      // IS NULL removes a column comment, making it genuinely absent.
+      sql("COMMENT ON TABLE testcat.ns1.ns2.t COLUMN (id IS NULL)")
+      assert(columnComment("testcat.ns1.ns2.t", "id").isEmpty)
+
+      // A nested field comment can likewise be removed with IS NULL.
+      sql("COMMENT ON TABLE testcat.ns1.ns2.t COLUMN (point.x IS NULL)")
+      val pointAfter = spark.table("testcat.ns1.ns2.t").schema("point")
+        .dataType.asInstanceOf[StructType]
+      assert(pointAfter("x").getComment().isEmpty)
+      assert(pointAfter("y").getComment().contains("y field"))
+    }
+
+    // Deeply nested fields (struct within struct) can be commented via the COLUMN (...) form.
+    // A parent field and its descendant cannot be changed in the same command
+    // (NOT_SUPPORTED_CHANGE_SAME_COLUMN), so comment them in separate statements.
+    withTable("testcat.ns1.ns2.deep") {
+      sql(
+        "CREATE TABLE testcat.ns1.ns2.deep(" +
+          "outer struct<inner: struct<leaf: int>>) USING foo")
+
+      sql("COMMENT ON TABLE testcat.ns1.ns2.deep COLUMN (outer.inner IS 'inner struct')")
+      sql("COMMENT ON TABLE testcat.ns1.ns2.deep COLUMN (outer.inner.leaf IS 'leaf field')")
+
+      val outerField = spark.table("testcat.ns1.ns2.deep").schema("outer")
+      val outerStruct = outerField.dataType.asInstanceOf[StructType]
+      assert(outerStruct("inner").getComment().contains("inner struct"))
+      val innerStruct = outerStruct("inner").dataType.asInstanceOf[StructType]
+      assert(innerStruct("leaf").getComment().contains("leaf field"))
+    }
+
+    // A nested field inside an array element (`points.element.y`) can be commented and removed,
+    // matching the reach of `ALTER TABLE ... ALTER COLUMN points.element.y COMMENT`.
+    withTable("testcat.ns1.ns2.arr") {
+      sql(
+        "CREATE TABLE testcat.ns1.ns2.arr(" +
+          "id int, points array<struct<x: double, y: double>>) USING foo")
+
+      def yField(): StructField = {
+        val elem = spark.table("testcat.ns1.ns2.arr").schema("points")
+          .dataType.asInstanceOf[ArrayType].elementType.asInstanceOf[StructType]
+        elem("y")
+      }
+
+      sql("COMMENT ON TABLE testcat.ns1.ns2.arr COLUMN (points.element.y IS 'y in array')")
+      assert(yField().getComment().contains("y in array"))
+
+      // IS NULL removes the array-element field comment.
+      sql("COMMENT ON TABLE testcat.ns1.ns2.arr COLUMN (points.element.y IS NULL)")
+      assert(yField().getComment().isEmpty)
+    }
+  }
+
+  test("SPARK-54831: COMMENT ON TABLE ... COLUMN works on the session catalog (V1 table)") {
+    spark.conf.set(V2_SESSION_CATALOG_IMPLEMENTATION, "builtin")
+
+    // Multiple top-level columns and nested fields work on an ordinary managed table, routed
+    // through the shared V2 execution path rather than the single-column V1 command.
+    withTable("t") {
+      sql("CREATE TABLE t(id int, data string, point struct<x: double, y: double>) USING json")
+
+      // Multiple top-level columns at once.
+      sql(
+        """COMMENT ON TABLE t COLUMN (
+          | id IS 'id col',
+          | data IS 'data col')""".stripMargin)
+      assert(columnComment("t", "id") === Some("id col"))
+      assert(columnComment("t", "data") === Some("data col"))
+
+      // Nested fields.
+      sql(
+        """COMMENT ON TABLE t COLUMN (
+          | point.x IS 'x field',
+          | point.y IS 'y field')""".stripMargin)
+      val struct = spark.table("t").schema("point").dataType.asInstanceOf[StructType]
+      assert(struct("x").getComment().contains("x field"))
+      assert(struct("y").getComment().contains("y field"))
+
+      // A single nested field via COMMENT ON TABLE ... COLUMN.
+      sql("COMMENT ON TABLE t COLUMN (point.x IS 'updated x')")
+      val struct2 = spark.table("t").schema("point").dataType.asInstanceOf[StructType]
+      assert(struct2("x").getComment().contains("updated x"))
+
+      // IS NULL removes comments (top-level and nested) on the session catalog too.
+      sql("COMMENT ON TABLE t COLUMN (id IS NULL, point.y IS NULL)")
+      assert(columnComment("t", "id").isEmpty)
+      val struct3 = spark.table("t").schema("point").dataType.asInstanceOf[StructType]
+      assert(struct3("y").getComment().isEmpty)
+
+      // The new comment is visible immediately via DESCRIBE (the relation cache is refreshed).
+      sql("COMMENT ON TABLE t COLUMN (data IS 'fresh comment')")
+      checkAnswer(
+        sql("DESCRIBE t data").filter("info_name = 'comment'").select("info_value"),
+        Row("fresh comment"))
+
+      // The table target accepts an IDENTIFIER(...) clause, like COMMENT ON TABLE ... IS.
+      sql("COMMENT ON TABLE IDENTIFIER('t') COLUMN (id IS 'via identifier')")
+      assert(columnComment("t", "id") === Some("via identifier"))
+    }
+
+    // char/varchar columns keep their declared type while their comment is updated.
+    withTable("t") {
+      sql("CREATE TABLE t(c char(5), v varchar(6)) USING parquet")
+      sql("COMMENT ON TABLE t COLUMN (c IS 'char comment', v IS 'varchar comment')")
+      assert(columnComment("t", "c") === Some("char comment"))
+      assert(columnComment("t", "v") === Some("varchar comment"))
+      val raw = spark.sessionState.catalog.getTableRawMetadata(
+        TableIdentifier("t", Some("default")))
+      assert(raw.schema("c").dataType === CharType(5))
+      assert(raw.schema("v").dataType === VarcharType(6))
+    }
+
+    // A parent field and its nested field still cannot be changed in the same command.
+    withTable("t") {
+      sql("CREATE TABLE t(point struct<x: double, y: double>) USING json")
+      val sqlText =
+        """COMMENT ON TABLE t COLUMN (
+          | point IS 'point col',
+          | point.x IS 'x field')""".stripMargin
+      checkError(
+        exception = intercept[AnalysisException](sql(sqlText)),
+        condition = "NOT_SUPPORTED_CHANGE_SAME_COLUMN",
+        parameters = Map(
+          "table" -> "`spark_catalog`.`default`.`t`",
+          "fieldName" -> "`point`"),
+        context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
+    }
+
+    // An unknown column is still reported as UNRESOLVED_COLUMN on the session catalog.
+    withTable("t") {
+      sql("CREATE TABLE t(id int) USING json")
+      val sqlText = "COMMENT ON TABLE t COLUMN (id IS 'x', nope IS 'y')"
+      checkError(
+        exception = analysisException(sqlText),
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map("objectName" -> "`nope`", "proposal" -> "`id`"),
+        context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
+    }
+
+    // Commenting a partition column is rejected.
+    withTable("t") {
+      sql("CREATE TABLE t(id int, p string) USING json PARTITIONED BY (p)")
+      checkError(
+        exception = intercept[AnalysisException](
+          sql("COMMENT ON TABLE t COLUMN (id IS 'id col', p IS 'part col')")),
+        condition = "CANNOT_ALTER_PARTITION_COLUMN",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t`",
+          "columnName" -> "`p`"))
+    }
+  }
+
+  test("SPARK-54831: session-catalog V1 comment routing is scoped to COMMENT ON ... COLUMN") {
+    spark.conf.set(V2_SESSION_CATALOG_IMPLEMENTATION, "builtin")
+
+    // The dedicated V1 comment command only handles the `COMMENT ON ... COLUMN` syntax. The
+    // equivalent bulk / nested-field `ALTER TABLE ... ALTER COLUMN ... COMMENT` forms build the
+    // same `AlterColumns` plan but keep their pre-existing UNSUPPORTED_FEATURE.TABLE_OPERATION
+    // error on the session catalog, so this PR does not silently change ALTER TABLE behavior.
+    withTable("t") {
+      sql("CREATE TABLE t(id int, data string, point struct<x: double, y: double>) USING json")
+
+      // Bulk ALTER COLUMN comment change (multiple columns) is still unsupported on V1.
+      checkError(
+        exception = intercept[AnalysisException](
+          sql("ALTER TABLE t ALTER COLUMN id COMMENT 'id col', data COMMENT 'data col'")),
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        sqlState = "0A000",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t`",
+          "operation" -> "ALTER COLUMN in bulk"))
+      assert(columnComment("t", "id").isEmpty)
+      assert(columnComment("t", "data").isEmpty)
+
+      // Nested-field ALTER COLUMN comment change is still unsupported on V1.
+      checkError(
+        exception = intercept[AnalysisException](
+          sql("ALTER TABLE t ALTER COLUMN point.x COMMENT 'x field'")),
+        condition = "UNSUPPORTED_FEATURE.TABLE_OPERATION",
+        sqlState = "0A000",
+        parameters = Map(
+          "tableName" -> "`spark_catalog`.`default`.`t`",
+          "operation" -> "ALTER COLUMN with qualified column"))
+      val struct = spark.table("t").schema("point").dataType.asInstanceOf[StructType]
+      assert(struct("x").getComment().isEmpty)
+
+      // The single-column, top-level ALTER COLUMN comment change keeps working on V1.
+      sql("ALTER TABLE t ALTER COLUMN id COMMENT 'id col'")
+      assert(columnComment("t", "id") === Some("id col"))
+    }
+  }
+
+  test("SPARK-54831: COMMENT ON TABLE ... COLUMN cannot change parent and child fields in the " +
+    "same command") {
+    spark.conf.set(V2_SESSION_CATALOG_IMPLEMENTATION, "builtin")
+
+    withTable("testcat.ns1.ns2.t") {
+      sql(
+        "CREATE TABLE testcat.ns1.ns2.t(id int, " +
+          "point struct<x: double, y: double>) USING foo")
+
+      val sqlText =
+        """COMMENT ON TABLE testcat.ns1.ns2.t COLUMN (
+          | point IS 'point col',
+          | point.x IS 'x field')""".stripMargin
+      checkError(
+        exception = intercept[AnalysisException](sql(sqlText)),
+        condition = "NOT_SUPPORTED_CHANGE_SAME_COLUMN",
+        parameters = Map(
+          "table" -> "`testcat`.`ns1`.`ns2`.`t`",
+          "fieldName" -> "`point`"),
+        context = ExpectedContext(fragment = sqlText, start = 0, stop = sqlText.length - 1))
+    }
+  }
+
+  // Returns the comment of a top-level column as stored in the table schema. Reads it from the
+  // StructField metadata (not DESCRIBE, which renders both an absent and an empty comment as the
+  // same empty string) so callers can distinguish a removed comment (None) from an empty one
+  // (Some("")).
+  private def columnComment(tableName: String, columnName: String): Option[String] = {
+    spark.table(tableName).schema(columnName).getComment()
+  }
+
   test("SPARK-31015: star expression should work for qualified column names for v2 tables") {
     val t = "testcat.ns1.ns2.tbl"
     withTable(t) {
@@ -3506,6 +4190,14 @@ class DataSourceV2SQLSuiteV1Filter
 
     assert(sql("SHOW CATALOGS LIKE 'testcat*'").collect() === Array(
       Row("testcat"), Row("testcat2")))
+
+    assert(sql("SHOW CATALOGS LIKE 'TESTCAT*'").collect() === Array(
+      Row("testcat"), Row("testcat2")))
+
+    assert(sql("SHOW CATALOGS 'TESTCAT*'").collect() === Array(
+      Row("testcat"), Row("testcat2")))
+
+    assert(sql("SHOW CATALOGS 'non_existing_catalog_pattern'").collect().isEmpty)
   }
 
   test("SPARK-49543: ShowCollations") {
@@ -3941,6 +4633,123 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("time travel with at syntax") {
+    sql("use testcat")
+    val t1 = "testcat.tSnapshot123456789"
+    val t2 = "testcat.t2345678910"
+    withTable(t1, t2) {
+      sql(s"CREATE TABLE $t1 (id int) USING foo")
+      sql(s"CREATE TABLE $t2 (id int) USING foo")
+      sql(s"INSERT INTO $t1 VALUES (1), (2)")
+      sql(s"INSERT INTO $t2 VALUES (3), (4)")
+
+      checkAnswer(sql("SELECT * FROM t@v2345678910"), Seq(Row(3), Row(4)))
+      checkAnswer(sql("SELECT * FROM t@V2345678910"), Seq(Row(3), Row(4)))
+      checkAnswer(sql("SELECT * FROM t@v'Snapshot123456789'"), Seq(Row(1), Row(2)))
+      checkAnswer(spark.read.table("t@v2345678910"), Seq(Row(3), Row(4)))
+      checkAnswer(spark.table("t@v2345678910"), Seq(Row(3), Row(4)))
+
+      checkError(
+        exception = intercept[ParseException] {
+          sql("SELECT * FROM t@v2345678910 VERSION AS OF 1")
+        },
+        condition = "MULTIPLE_TIME_TRAVEL_SPEC",
+        parameters = Map.empty,
+        context = ExpectedContext(fragment = "VERSION AS OF 1", start = 28, stop = 42))
+      checkError(
+        exception = intercept[ParseException] {
+          sql("SELECT * FROM t@v2345678910 TIMESTAMP AS OF '2019-01-29'")
+        },
+        condition = "MULTIPLE_TIME_TRAVEL_SPEC",
+        parameters = Map.empty,
+        context = ExpectedContext(
+          fragment = "TIMESTAMP AS OF '2019-01-29'", start = 28, stop = 55))
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.read.option("versionAsOf", "2345678910").table("t@v2345678910").collect()
+        },
+        condition = "MULTIPLE_TIME_TRAVEL_SPEC",
+        parameters = Map.empty)
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.read.option("timestampAsOf", "2019-01-29").table("t@v2345678910").collect()
+        },
+        condition = "MULTIPLE_TIME_TRAVEL_SPEC",
+        parameters = Map.empty)
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT * FROM t@v2345678910 WITH ('timestampAsOf' = '2019-01-29')")
+        },
+        condition = "MULTIPLE_TIME_TRAVEL_SPEC",
+        parameters = Map.empty)
+
+      withSQLConf(SQLConf.TIME_TRAVEL_AT_SYNTAX_ENABLED.key -> "false") {
+        checkError(
+          exception = intercept[ParseException] {
+            sql("SELECT * FROM t@v2345678910")
+          },
+          condition = "UNSUPPORTED_FEATURE.TIME_TRAVEL_AT_SYNTAX",
+          parameters = Map("config" -> "\"spark.sql.timeTravel.atSyntax.enabled\""),
+          context = ExpectedContext(fragment = "t@v2345678910", start = 14, stop = 26))
+        intercept[ParseException](spark.read.table("t@v2345678910"))
+      }
+    }
+
+    val ts1 = DateTimeUtils.stringToTimestampAnsi(
+      UTF8String.fromString("2019-01-29 00:37:58"),
+      DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone))
+    val t3 = s"testcat.t$ts1"
+    withTable(t3) {
+      sql(s"CREATE TABLE $t3 (id int) USING foo")
+      sql(s"INSERT INTO $t3 VALUES (5), (6)")
+
+      checkAnswer(sql("SELECT * FROM t@20190129003758000"), Seq(Row(5), Row(6)))
+      checkAnswer(spark.read.table("t@20190129003758000"), Seq(Row(5), Row(6)))
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.read.option("versionAsOf", "1").table("t@20190129003758000").collect()
+        },
+        condition = "MULTIPLE_TIME_TRAVEL_SPEC",
+        parameters = Map.empty)
+      checkError(
+        exception = intercept[AnalysisException] {
+          spark.read.option("timestampAsOf", "2019-01-29").table("t@20190129003758000").collect()
+        },
+        condition = "MULTIPLE_TIME_TRAVEL_SPEC",
+        parameters = Map.empty)
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql("SELECT * FROM t@20190129003758000 WITH ('timestampAsOf' = '2019-01-29')")
+        },
+        condition = "MULTIPLE_TIME_TRAVEL_SPEC",
+        parameters = Map.empty)
+    }
+
+    intercept[ParseException](sql("SELECT * FROM t@foo"))
+    intercept[ParseException](spark.read.table("t@foo"))
+    withTable("testcat.`weird@v1`") {
+      sql("CREATE TABLE testcat.`weird@v1` (id int) USING foo")
+      sql("INSERT INTO testcat.`weird@v1` VALUES (42)")
+      checkAnswer(sql("SELECT * FROM `weird@v1`"), Row(42))
+      checkAnswer(spark.read.table("`weird@v1`"), Row(42))
+    }
+
+    withTempView("v") {
+      spark.range(1).createOrReplaceTempView("v")
+      checkError(
+        exception = analysisException("SELECT * FROM v@v1"),
+        condition = "UNSUPPORTED_FEATURE.TIME_TRAVEL",
+        sqlState = None,
+        parameters = Map("relationId" -> "`v`"))
+    }
+    checkError(
+      exception = analysisException("WITH x AS (SELECT 1) SELECT * FROM x@v1"),
+      condition = "UNSUPPORTED_FEATURE.TIME_TRAVEL",
+      sqlState = None,
+      parameters = Map("relationId" -> "`x`"))
+  }
+
   test("SPARK-37827: put build-in properties into V1Table.properties to adapt v2 command") {
     val t = "tbl"
     withTable(t) {
@@ -4023,6 +4832,23 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
+  test("SPARK-61512: REPLACE WHERE with a CHAR condition in an OR with a partition condition") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, dep char(8)) USING foo PARTITIONED BY (id, dep)")
+      sql(s"INSERT INTO $t VALUES (1L, 'hr'), (2L, 'it')")
+      // the source does not accept an OR of V1 filters, so nothing is replaced
+      checkError(
+        exception = intercept[SparkException] {
+          sql(s"INSERT INTO $t REPLACE WHERE dep = 'hr' OR id = 2 VALUES (3L, 'hr')")
+        },
+        condition = "_LEGACY_ERROR_TEMP_2245",
+        parameters = Map("table" -> ".*"),
+        matchPVals = true)
+      checkAnswer(spark.table(t), Seq(Row(1L, "hr      "), Row(2L, "it      ")))
+    }
+  }
+
   test("Session variable in INSERT REPLACE WHERE") {
     val t = "testcat.tbl"
     withTable(t) {
@@ -4066,6 +4892,161 @@ class DataSourceV2SQLSuiteV1Filter
       checkAnswer(
         spark.table(s"$t"),
         Seq(Row(1L, "a"), Row(2L, "b"), Row(4L, "d"), Row(5L, "e"), Row(6L, "f")))
+    }
+  }
+
+  test("Selective Overwrite: REPLACE WHERE with column list - maps source columns by position") {
+    val df = spark.createDataFrame(Seq((1L, "a"), (2L, "b"), (3L, "c"))).toDF("id", "data")
+    df.createOrReplaceTempView("source")
+    val df2 = spark.createDataFrame(Seq(("d", 4L), ("e", 5L), ("f", 6L))).toDF("data", "id")
+    df2.createOrReplaceTempView("source2")
+
+    val t = "testcat.tbl"
+    withTable(t) {
+      spark.sql(
+        s"CREATE TABLE $t (id bigint, data string) USING foo PARTITIONED BY (id)")
+      spark.sql(s"INSERT INTO TABLE $t SELECT * FROM source")
+
+      spark.sql(s"INSERT INTO $t (data, id) REPLACE WHERE id = 3 SELECT * FROM source2")
+      checkAnswer(
+        spark.table(s"$t"),
+        Seq(Row(1L, "a"), Row(2L, "b"), Row(4L, "d"), Row(5L, "e"), Row(6L, "f")))
+    }
+  }
+
+  test("Selective Overwrite: REPLACE WHERE with column list - omitted column becomes null") {
+    val df = spark.createDataFrame(Seq((1L, "a"), (2L, "b"), (3L, "c"))).toDF("id", "data")
+    df.createOrReplaceTempView("source")
+    val df2 = spark.createDataFrame(Seq(Tuple1(4L), Tuple1(5L))).toDF("id")
+    df2.createOrReplaceTempView("source2_ids")
+
+    val t = "testcat.tbl"
+    withTable(t) {
+      spark.sql(
+        s"CREATE TABLE $t (id bigint, data string) USING foo PARTITIONED BY (id)")
+      spark.sql(s"INSERT INTO TABLE $t SELECT * FROM source")
+
+      spark.sql(s"INSERT INTO $t (id) REPLACE WHERE id = 3 SELECT * FROM source2_ids")
+      checkAnswer(
+        spark.table(s"$t"),
+        Seq(Row(1L, "a"), Row(2L, "b"), Row(4L, null), Row(5L, null)))
+    }
+  }
+
+  test("Selective Overwrite: REPLACE WHERE with column list - too few data columns") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      spark.sql(s"CREATE TABLE $t (id bigint, data string) USING foo PARTITIONED BY (id)")
+      checkError(
+        exception = analysisException(
+          s"INSERT INTO $t (id, data) REPLACE WHERE id = 1 SELECT 1"),
+        condition = "INSERT_COLUMN_ARITY_MISMATCH.NOT_ENOUGH_DATA_COLUMNS",
+        parameters = Map(
+          "tableName" -> "`testcat`.`tbl`",
+          "tableColumns" -> "`id`, `data`",
+          "dataColumns" -> "`1`"))
+    }
+  }
+
+  test("Selective Overwrite: REPLACE WHERE with column list - too many data columns") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      spark.sql(s"CREATE TABLE $t (id bigint, data string) USING foo PARTITIONED BY (id)")
+      checkError(
+        exception = analysisException(
+          s"INSERT INTO $t (id) REPLACE WHERE id = 1 SELECT 1, 'a'"),
+        condition = "INSERT_COLUMN_ARITY_MISMATCH.TOO_MANY_DATA_COLUMNS",
+        parameters = Map(
+          "tableName" -> "`testcat`.`tbl`",
+          "tableColumns" -> "`id`",
+          "dataColumns" -> "`1`, `a`"))
+    }
+  }
+
+  test("Selective Overwrite: REPLACE WHERE with column list - unknown target column") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      spark.sql(s"CREATE TABLE $t (id bigint, data string) USING foo PARTITIONED BY (id)")
+      checkError(
+        exception = analysisException(
+          s"INSERT INTO $t (id, nonexistent) REPLACE WHERE id = 1 SELECT 1, 'a'"),
+        condition = "UNRESOLVED_COLUMN.WITH_SUGGESTION",
+        parameters = Map(
+          "objectName" -> "`nonexistent`",
+          "proposal" -> "`id`, `data`"),
+        context = ExpectedContext(
+          fragment = s"INSERT INTO $t (id, nonexistent) REPLACE WHERE id = 1",
+          start = 0,
+          stop = 50 + t.length))
+    }
+  }
+
+  test("Selective Overwrite: REPLACE WHERE with column list - duplicate columns") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      spark.sql(s"CREATE TABLE $t (id bigint, data string) USING foo PARTITIONED BY (id)")
+      checkError(
+        exception = analysisException(
+          s"INSERT INTO $t (id, id) REPLACE WHERE id = 1 SELECT 1, 2"),
+        condition = "COLUMN_ALREADY_EXISTS",
+        parameters = Map("columnName" -> "`id`"))
+    }
+  }
+
+  test("Selective Overwrite: REPLACE WHERE with column list passes write options to the write") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      spark.sql(s"CREATE TABLE $t (id bigint, data string) USING foo PARTITIONED BY (id)")
+      spark.sql(s"INSERT INTO $t VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+
+      // The in-memory table fails the write only if the option reaches the write path.
+      intercept[IllegalStateException] {
+        spark.sql(
+          s"INSERT INTO $t WITH (`${InMemoryBaseTable.SIMULATE_FAILED_WRITE_OPTION}` = true) " +
+            "(data, id) REPLACE WHERE id = 3 SELECT 'z', 3")
+      }
+      checkAnswer(
+        spark.table(t),
+        Seq(Row(1L, "a"), Row(2L, "b"), Row(3L, "c")))
+    }
+  }
+
+  test("Selective Overwrite: REPLACE WHERE with column list maps struct fields by position") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      spark.sql(
+        s"CREATE TABLE $t (id bigint, info struct<x: int, y: int>) USING foo PARTITIONED BY (id)")
+      spark.sql(
+        s"INSERT INTO $t VALUES (1, named_struct('x', 10, 'y', 20)), " +
+          "(2, named_struct('x', 30, 'y', 40))")
+
+      // Column list reorders top-level columns; struct fields still map by position, so the
+      // source's ('y', 'x') order lands in the target's (x, y).
+      spark.sql(
+        s"INSERT INTO $t (info, id) REPLACE WHERE id = 1 " +
+          "SELECT named_struct('y', 100, 'x', 200), 1")
+      checkAnswer(
+        spark.sql(s"SELECT id, info.x, info.y FROM $t ORDER BY id"),
+        Seq(Row(1L, 100, 200), Row(2L, 30, 40)))
+    }
+  }
+
+  test("Selective Overwrite: WITH SCHEMA EVOLUTION with column list widens the reordered column") {
+    val t = "testcat.tbl"
+    withTable(t) {
+      spark.sql(s"CREATE TABLE $t (id int, data string) USING foo PARTITIONED BY (id)")
+      spark.sql(s"INSERT INTO $t VALUES (1, 'a'), (2, 'b')")
+
+      // The column list reorders to (data, id) and supplies a BIGINT for id at position 1.
+      // Schema evolution must widen `id` (not `data`) to BIGINT.
+      spark.sql(
+        s"INSERT WITH SCHEMA EVOLUTION INTO $t (data, id) " +
+          "REPLACE WHERE id = 1 SELECT 'a', CAST(100 AS BIGINT)")
+
+      assert(spark.table(t).schema("id").dataType === LongType)
+      checkAnswer(
+        spark.table(t).orderBy("data"),
+        Seq(Row(100L, "a"), Row(2L, "b")))
     }
   }
 
@@ -4234,47 +5215,37 @@ class DataSourceV2SQLSuiteV1Filter
     }
   }
 
-  test("SPARK-40045: Move the post-Scan Filters to the far right") {
-    val t1 = s"${catalogAndNamespace}table"
-    withUserDefinedFunction("udfStrLen" -> true) {
-      withTable(t1) {
-        spark.udf.register("udfStrLen", (str: String) => str.length)
-        sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format")
-        sql(s"INSERT INTO $t1 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
+  gridTest("SPARK-40045: post-scan filter order")(
+      for {
+        preserveOrder <- Seq(false, true)
+        udfFirst <- Seq(false, true)
+      } yield (preserveOrder, udfFirst)) { case (preserveOrder, udfFirst) =>
+    withSQLConf(SQLConf.PRESERVE_QUERY_FILTER_ORDER.key -> preserveOrder.toString) {
+      val t1 = s"${catalogAndNamespace}table"
+      withUserDefinedFunction("udfStrLen" -> true) {
+        withTable(t1) {
+          spark.udf.register("udfStrLen", (str: String) => str.length)
+          sql(s"CREATE TABLE $t1 (id bigint, data string) USING $v2Format")
+          sql(s"INSERT INTO $t1 VALUES (1, 'a'), (2, 'b'), (3, 'c')")
 
-        val filterBefore = spark.sql(
-          s"""
-             |SELECT id, data FROM $t1
-             |WHERE udfStrLen(data) = 1
-             |and id = 2
-             |""".stripMargin
-        )
-        val conditionBefore =
-          find(filterBefore.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
-            .head.asInstanceOf[FilterExec]
-            .condition
-        val expressionsBefore = splitConjunctivePredicates(conditionBefore)
-        assert(expressionsBefore.length == 3
-          && expressionsBefore(0).toString.trim.startsWith("isnotnull(id")
-          && expressionsBefore(1).toString.trim.startsWith("(id")
-          && expressionsBefore(2).toString.trim.startsWith("(udfStrLen(data"))
-
-        val filterAfter = spark.sql(
-          s"""
-             |SELECT id, data FROM $t1
-             |WHERE id = 2
-             |and udfStrLen(data) = 1
-             |""".stripMargin
-        )
-        val conditionAfter =
-          find(filterAfter.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
-            .head.asInstanceOf[FilterExec]
-            .condition
-        val expressionsAfter = splitConjunctivePredicates(conditionAfter)
-        assert(expressionsAfter.length == 3
-          && expressionsAfter(0).toString.trim.startsWith("isnotnull(id")
-          && expressionsAfter(1).toString.trim.startsWith("(id")
-          && expressionsAfter(2).toString.trim.startsWith("(udfStrLen(data"))
+          val predicates = if (udfFirst) {
+            Seq("udfStrLen(data) = 1", "id = 2")
+          } else {
+            Seq("id = 2", "udfStrLen(data) = 1")
+          }
+          val df = sql(s"SELECT id, data FROM $t1 WHERE ${predicates.mkString(" AND ")}")
+          val condition = find(df.queryExecution.executedPlan)(_.isInstanceOf[FilterExec])
+            .head.asInstanceOf[FilterExec].condition
+          val expressions = splitConjunctivePredicates(condition).map(_.toString.trim)
+          val expected = if (preserveOrder && udfFirst) {
+            Seq("isnotnull(id", "(udfStrLen(data", "(id")
+          } else {
+            Seq("isnotnull(id", "(id", "(udfStrLen(data")
+          }
+          assert(expressions.corresponds(expected)(_.startsWith(_)),
+            s"Unexpected filter order: $expressions")
+          checkAnswer(df, Row(2L, "b"))
+        }
       }
     }
   }
@@ -4557,6 +5528,65 @@ class DataSourceV2SQLSuiteV1Filter
     checkWriteOperations("read_only_cat")
   }
 
+  test("SPARK-58370: read-only catalog, write whose query reads the target table") {
+    def assertPrivilegeError(f: => Unit, privileges: String): Unit = {
+      val e = intercept[RuntimeException](f)
+      assert(e.getMessage == s"cannot write with $privileges")
+    }
+
+    def checkWritesReadingTheTarget(catalog: String): Unit = {
+      withSQLConf(s"spark.sql.catalog.$catalog" -> classOf[ReadOnlyCatalog].getName) {
+        val tbl = s"$catalog.default.t"
+        withTable(tbl) {
+          sql(s"CREATE TABLE $tbl (i INT)")
+
+          // The write target is resolved after its query, so it used to find the query's
+          // relation in the per-query relation cache and skip `loadTable(ident, writePrivileges)`.
+          assertPrivilegeError(sql(s"INSERT INTO $tbl SELECT * FROM $tbl"), "INSERT")
+          assertPrivilegeError(
+            sql(s"INSERT OVERWRITE $tbl SELECT * FROM $tbl"), "DELETE,INSERT")
+          assertPrivilegeError(
+            sql(s"INSERT OVERWRITE $tbl SELECT * FROM $tbl WHERE 1 = 0"), "DELETE,INSERT")
+          assertPrivilegeError(
+            sql(s"INSERT INTO $tbl REPLACE WHERE i = 0 SELECT * FROM $tbl"), "DELETE,INSERT")
+          // The reference to the target can be anywhere in the query.
+          assertPrivilegeError(
+            sql(s"INSERT INTO $tbl SELECT i FROM (SELECT i FROM $tbl) x"), "INSERT")
+          assertPrivilegeError(
+            sql(s"WITH c AS (SELECT i FROM $tbl) INSERT INTO $tbl SELECT i FROM c"), "INSERT")
+
+          // `DataFrameWriterV2` passes the unanalyzed query plan, so its target is resolved in the
+          // same analyzer run as the query's reference to the same table.
+          assertPrivilegeError(sql(s"SELECT * FROM $tbl").writeTo(tbl).append(), "INSERT")
+          assertPrivilegeError(
+            sql(s"SELECT * FROM $tbl").writeTo(tbl).overwritePartitions(), "DELETE,INSERT")
+          assertPrivilegeError(sql(s"SELECT * FROM $tbl").write.insertInto(tbl), "INSERT")
+
+          // Row-level operations resolve the target before the source / subquery, so these were
+          // already checked; they are here to keep both orders covered.
+          assertPrivilegeError(
+            sql(s"UPDATE $tbl SET i = 0 WHERE i IN (SELECT i FROM $tbl)"), "UPDATE")
+          assertPrivilegeError(
+            sql(s"DELETE FROM $tbl WHERE i IN (SELECT i FROM $tbl)"), "DELETE")
+          assertPrivilegeError(
+            sql(
+              s"""
+                 |MERGE INTO $tbl USING (SELECT i FROM $tbl) AS source
+                 |ON source.i = $tbl.i
+                 |WHEN MATCHED THEN UPDATE SET *
+                 |""".stripMargin),
+            "UPDATE")
+        }
+      }
+    }
+
+    // Reset CatalogManager to clear the materialized `spark_catalog` instance, so that we can
+    // configure a new implementation.
+    spark.sessionState.catalogManager.reset()
+    checkWritesReadingTheTarget(SESSION_CATALOG_NAME)
+    checkWritesReadingTheTarget("read_only_self_ref_cat")
+  }
+
   test("StagingTableCatalog without atomic support") {
     withSQLConf("spark.sql.catalog.fakeStagedCat" -> classOf[FakeStagedTableCatalog].getName) {
       withTable("fakeStagedCat.t") {
@@ -4728,11 +5758,26 @@ class DataSourceV2SQLSuiteV1Filter
   }
 }
 
+@DataSourceV2Test
 class DataSourceV2SQLSuiteV2Filter extends DataSourceV2SQLSuite {
-  import org.apache.spark.sql.catalyst.expressions.DynamicPruning
-  import org.apache.spark.sql.execution.datasources.v2.BatchScanExec
-
   override protected val catalogAndNamespace = "testv2filter.ns1.ns2."
+
+  test("SPARK-61512: overwrite by a condition on a CHAR column stored without padding") {
+    val t = s"${catalogAndNamespace}tbl"
+    withTable(t) {
+      sql(s"CREATE TABLE $t (id bigint, dep char(8)) USING foo PARTITIONED BY (dep) " +
+        s"TBLPROPERTIES ('${InMemoryTableWithV2Filter.AcceptCharReadSidePaddingKey}' = 'true')")
+      withSQLConf(SQLConf.LEGACY_CHAR_VARCHAR_AS_STRING.key -> "true") {
+        sql(s"INSERT INTO $t VALUES (1L, 'hr'), (2L, 'it')")
+      }
+      sql(s"INSERT INTO $t VALUES (3L, 'hr'), (4L, 'it')")
+
+      // the source pads the stored values, so it deletes them whether stored with padding or not
+      sql(s"INSERT INTO $t REPLACE WHERE dep = 'hr' VALUES (5L, 'hr')")
+      sql(s"INSERT OVERWRITE $t PARTITION (dep = 'it') VALUES (6L)")
+      checkAnswer(spark.table(t), Seq(Row(5L, "hr      "), Row(6L, "it      ")))
+    }
+  }
 
   test("SPARK-56467: scalar subquery filters on partition columns are pushed into runtimeFilters") {
     val tbl = s"${catalogAndNamespace}tbl"
@@ -4760,6 +5805,78 @@ class DataSourceV2SQLSuiteV2Filter extends DataSourceV2SQLSuite {
       assert(!batchScan.runtimeFilters.exists(
         _.isInstanceOf[DynamicPruning]),
         "Expected non-DPP runtime filter (scalar subquery)")
+
+      // Verify partition pruning: only 1 of 10 partitions should remain
+      val numPartitions = batchScan.filteredPartitions.count(_.isDefined)
+      assert(numPartitions == 1,
+        s"Expected 1 partition after scalar subquery pruning, got $numPartitions")
+    }
+  }
+
+  test("SPARK-58207: non-deterministic scalar subquery filters are not pushed into " +
+    "runtimeFilters") {
+    val tbl = s"${catalogAndNamespace}tbl"
+    val dim = s"${catalogAndNamespace}dim"
+    withTable(tbl, dim) {
+      sql(s"CREATE TABLE $tbl (id INT, part INT) USING $v2Format PARTITIONED BY (part)")
+      for (i <- 0 until 10) {
+        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
+      }
+
+      sql(s"CREATE TABLE $dim (val INT) USING $v2Format")
+      sql(s"INSERT INTO $dim VALUES (3)")
+
+      // `part = (subquery) OR rand() < 0.5` references only the partition column and holds a
+      // scalar subquery, so it is a candidate for runtime pushdown, but it is non-deterministic.
+      // Routing it would push it to the source for pruning while the FilterExec above the scan
+      // re-evaluates it, and a partition the source dropped on its own evaluation could not be
+      // recovered.
+      val df = sql(
+        s"SELECT * FROM $tbl WHERE part = (SELECT max(val) FROM $dim) OR rand() < 0.5")
+      df.collect()
+
+      val batchScan = collect(df.queryExecution.executedPlan) {
+        case b: BatchScanExec => b
+      }.head
+      assert(batchScan.runtimeFilters.isEmpty,
+        s"Expected no runtime filters for a non-deterministic filter, " +
+          s"got ${batchScan.runtimeFilters}")
+
+      // No pruning at the source, and the filter is still evaluated by Spark after the scan.
+      val numPartitions = batchScan.filteredPartitions.count(_.isDefined)
+      assert(numPartitions == 10,
+        s"Expected all 10 partitions to be retained, got $numPartitions")
+      val postScanConditions = collect(df.queryExecution.executedPlan) {
+        case f: FilterExec => f.condition
+      }
+      assert(postScanConditions.exists(!_.deterministic),
+        s"Expected the non-deterministic filter above the scan, got $postScanConditions")
+    }
+  }
+
+  test("SPARK-60569: scalar subquery filters merged by MergeSubplans are pushed to the scan") {
+    val tbl = s"${catalogAndNamespace}tbl"
+    val dim = s"${catalogAndNamespace}dim"
+    withTable(tbl, dim) {
+      sql(s"CREATE TABLE $tbl (id INT, part INT) USING $v2Format PARTITIONED BY (part)")
+      for (i <- 0 until 10) {
+        sql(s"INSERT INTO $tbl VALUES ($i, $i)")
+      }
+
+      sql(s"CREATE TABLE $dim (val INT) USING $v2Format")
+      sql(s"INSERT INTO $dim VALUES (1), (3)")
+
+      // `MergeSubplans` merges the two subqueries into one, and each filter reads its result out
+      // of the struct the merged one returns.
+      val df = sql(s"SELECT * FROM $tbl " +
+        s"WHERE part = (SELECT max(val) FROM $dim) AND id > (SELECT min(val) FROM $dim)")
+      checkAnswer(df, Row(3, 3))
+
+      val batchScan = collect(df.queryExecution.executedPlan) {
+        case b: BatchScanExec => b
+      }.head
+      assert(batchScan.runtimeFilters.exists(_.exists(_.isInstanceOf[GetStructField])),
+        s"Expected a runtime filter on a merged scalar subquery, got ${batchScan.runtimeFilters}")
 
       // Verify partition pruning: only 1 of 10 partitions should remain
       val numPartitions = batchScan.filteredPartitions.count(_.isDefined)

@@ -17,10 +17,16 @@
 
 package org.apache.spark.sql.catalyst.util
 
-import org.apache.spark.sql.catalyst.plans.logical.ColumnDefinition
-import org.apache.spark.sql.connector.catalog.{Identifier, TableCatalog, TableCatalogCapability}
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.expressions.{Attribute, AttributeReference, Expression, V2ExpressionUtils}
+import org.apache.spark.sql.catalyst.plans.logical.{ColumnDefinition, LogicalPlan}
+import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
+import org.apache.spark.sql.connector.catalog.{Column, GenerationExpression, Identifier, Table,
+  TableCapability, TableCatalog, TableCatalogCapability}
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.types.{StructField, StructType}
+import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.types.{Metadata, MetadataBuilder, StructField, StructType}
 
 /**
  * This object contains utility methods and values for Generated Columns
@@ -34,18 +40,39 @@ object GeneratedColumn {
   val GENERATION_EXPRESSION_METADATA_KEY = "GENERATION_EXPRESSION"
 
   /**
+   * The metadata key marking a generated column in a write target's output as one whose value
+   * Spark computed from the generation expression, so that it is not validated against the
+   * expression that produced it. Only set while resolving a write.
+   */
+  val AUTO_FILLED_GENERATED_COLUMN_METADATA_KEY = "__auto_filled_generated_column"
+
+  /**
    * Whether the given `field` is a generated column
    */
   def isGeneratedColumn(field: StructField): Boolean = {
-    field.metadata.contains(GENERATION_EXPRESSION_METADATA_KEY)
+    isGeneratedColumn(field.metadata)
+  }
+
+  /**
+   * Whether the given metadata indicates a generated column
+   */
+  def isGeneratedColumn(metadata: Metadata): Boolean = {
+    metadata.contains(GENERATION_EXPRESSION_METADATA_KEY)
   }
 
   /**
    * Returns the generation expression stored in the column metadata if it exists
    */
   def getGenerationExpression(field: StructField): Option[String] = {
-    if (isGeneratedColumn(field)) {
-      Some(field.metadata.getString(GENERATION_EXPRESSION_METADATA_KEY))
+    getGenerationExpression(field.metadata)
+  }
+
+  /**
+   * Returns the generation expression stored in the metadata if it exists
+   */
+  def getGenerationExpression(metadata: Metadata): Option[String] = {
+    if (isGeneratedColumn(metadata)) {
+      Some(metadata.getString(GENERATION_EXPRESSION_METADATA_KEY))
     } else {
       None
     }
@@ -73,5 +100,159 @@ object GeneratedColumn {
           catalog, ident, "generated columns")
       }
     }
+  }
+
+  /**
+   * Whether the table wants Spark to auto-fill generated column values and enforce generated
+   * column constraints during writes (the
+   * [[TableCapability.GENERATE_COLUMN_VALUES_ON_WRITE]] capability). Without it, the connector is
+   * responsible for handling generated column values.
+   */
+  def supportsGeneratedColumnsOnWrite(table: Table): Boolean = {
+    table.capabilities().contains(TableCapability.GENERATE_COLUMN_VALUES_ON_WRITE)
+  }
+
+  /**
+   * Returns the generation expression of the V2 column `col`, if it is a generated column. A
+   * connector can implement only the legacy SQL getter [[Column.generationExpression]], which
+   * auto-fill reads as well, so fall back to it. Also retain that SQL when the new getter provides
+   * only a modeled expression.
+   */
+  def columnGenerationExpression(col: Column): Option[GenerationExpression] = {
+    Option(col.columnGenerationExpression())
+      .map { expression =>
+        if (expression.getSql != null) {
+          expression
+        } else {
+          Option(col.generationExpression())
+            .map(sql => new GenerationExpression(sql, expression.getExpression))
+            .getOrElse(expression)
+        }
+      }
+      .orElse(Option(col.generationExpression()).map(new GenerationExpression(_)))
+  }
+
+  /**
+   * Whether the table supports generated columns on write (see
+   * [[supportsGeneratedColumnsOnWrite]]) and the given columns include at least one generated
+   * column.
+   */
+  def supportsGeneratedColumnsOnWrite(
+      table: Table,
+      columns: Array[Column]): Boolean = {
+    supportsGeneratedColumnsOnWrite(table) &&
+      columns.exists(columnGenerationExpression(_).isDefined)
+  }
+
+  /**
+   * Reads a generation expression for both auto-fill and validation. Convert the modeled expression
+   * once, falling back to SQL text when it is absent or cannot be converted, as defaults and CHECK
+   * constraints do. Conversion is deferred so presence checks do not read either form.
+   */
+  private[sql] class ExpressionReader(
+      relation: DataSourceV2Relation,
+      colName: String,
+      genExpr: GenerationExpression) {
+    private lazy val modeledExpression = Option(genExpr.getExpression).flatMap { expression =>
+      SQLConf.withExistingConf(StoredExpressionText.fixedConf(SQLConf.get)) {
+        V2ExpressionUtils.toCatalyst(expression)
+      }
+    }
+
+    def toCatalyst(readSql: String => Expression = StoredExpressionText.parse): Expression = {
+      modeledExpression.orElse(Option(genExpr.getSql).map(readSql))
+        .getOrElse {
+          val operation = s"a value for the generated column ${toSQLId(colName)}, because " +
+            s"Spark cannot convert its expression ${genExpr.getExpression}"
+          // A relation of a TableProvider has no catalog and no identifier.
+          throw ((relation.catalog, relation.identifier) match {
+            case (Some(catalog), Some(ident)) =>
+              QueryCompilationErrors.unsupportedTableOperationError(catalog, ident, operation)
+            case _ =>
+              QueryCompilationErrors.unsupportedTableOperationError(relation.table, operation)
+          })
+        }
+    }
+
+    def sql: String = modeledExpression.map(_.sql).getOrElse(genExpr.getSql)
+
+    /**
+     * Only SQL text may fall back to analysis under the writing session's settings. The CHAR and
+     * VARCHAR types of the table are added to `input`, so that a string literal compared with a
+     * CHAR column is padded as the stored values are.
+     */
+    def analyze[E <: Expression](
+        expr: E,
+        inSession: => E,
+        input: Seq[Attribute],
+        analyzer: LogicalPlan => LogicalPlan): E = {
+      val inputWithTypes = CharVarcharUtils.withCharVarcharTypes(input, relation.table.columns())
+      if (modeledExpression.isEmpty) {
+        StoredExpressionText.analyze(expr, inSession, inputWithTypes, analyzer)
+      } else {
+        try {
+          StoredExpressionText.analyzeStrict(expr, inputWithTypes, analyzer)
+        } catch {
+          case error: AnalysisException =>
+            val tableName = (relation.catalog, relation.identifier) match {
+              case (Some(catalog), Some(ident)) =>
+                toSQLId(Seq(catalog.name) ++ ident.namespace.toSeq :+ ident.name)
+              case _ => toSQLId(relation.table.name())
+            }
+            throw new AnalysisException(
+              errorClass = "INVALID_GENERATED_COLUMN_EXPRESSION",
+              messageParameters = Map(
+                "tableName" -> tableName,
+                "columnName" -> toSQLId(colName),
+                "expression" -> sql,
+                "reason" -> error.getMessage),
+              cause = Some(error))
+        }
+      }
+    }
+  }
+
+  /**
+   * When a write supplies its own value for a generated column, that value must agree with the
+   * generation expression, so ResolveTableConstraints validates it with a CheckInvariant, the same
+   * way it enforces a table's CHECK constraints. In contrast, values computed by Spark from the
+   * generation expression pass that check by construction, so this mark is what tells the rule to
+   * skip them.
+   *
+   * Returns a write target's `output` with the generated columns named in `autoFilled` marked as
+   * computed by Spark, so that it can skip CheckInvariant validation.
+   *
+   * Columns are left unmarked by default, so a value that did not come from the generation
+   * expression is always validated.
+   */
+  def markAutoFilledGeneratedColumns(
+      output: Seq[AttributeReference],
+      autoFilled: Set[String]): Seq[AttributeReference] = {
+    output.map { attr =>
+      if (autoFilled.contains(attr.name)) {
+        withMetadataEntry(attr, AUTO_FILLED_GENERATED_COLUMN_METADATA_KEY, "true")
+      } else {
+        attr
+      }
+    }
+  }
+
+  /**
+   * Whether `attr` is a generated column whose value Spark computed from the generation
+   * expression (see [[markAutoFilledGeneratedColumns]]).
+   */
+  def isAutoFilledGeneratedColumn(attr: Attribute): Boolean = {
+    attr.metadata.contains(AUTO_FILLED_GENERATED_COLUMN_METADATA_KEY)
+  }
+
+  private def withMetadataEntry(
+      attr: AttributeReference,
+      key: String,
+      value: String): AttributeReference = {
+    val metadata = new MetadataBuilder()
+      .withMetadata(attr.metadata)
+      .putString(key, value)
+      .build()
+    attr.withMetadata(metadata).asInstanceOf[AttributeReference]
   }
 }

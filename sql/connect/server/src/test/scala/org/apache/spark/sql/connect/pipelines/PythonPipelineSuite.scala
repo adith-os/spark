@@ -137,14 +137,16 @@ class PythonPipelineSuite
     TableIdentifier(catalog = Option("spark_catalog"), database = Option("default"), table = name)
   }
 
+  private def sessionCaseSensitive: Boolean = spark.sessionState.conf.caseSensitiveAnalysis
+
   test("basic") {
     val graph = buildGraph("""
         |@dp.table
         |def table1():
         |    return spark.readStream.format("rate").load()
         |""".stripMargin)
-      .resolve()
-      .validate()
+      .resolve(sessionCaseSensitive)
+      .validate(sessionCaseSensitive)
     assert(graph.flows.size == 1)
     assert(graph.tables.size == 1)
   }
@@ -168,11 +170,11 @@ class PythonPipelineSuite
       cond = flowProgressEvent =>
         flowProgressEvent.origin.sourceCodeLocation == Option(
           QueryOrigin(
-            language = Option(Python()),
-            filePath = Option("<string>"),
-            line = Option(36),
-            objectName = Option("spark_catalog.default.table1"),
-            objectType = Option(QueryOriginType.Flow.toString))),
+            language = Some(Python),
+            filePath = Some("<string>"),
+            line = Some(36),
+            objectName = Some("spark_catalog.default.table1"),
+            objectType = Some(QueryOriginType.Flow.toString))),
       errorChecker = ex =>
         ex.getMessage.contains(
           "A column, variable, or function parameter with name `name` cannot be resolved."),
@@ -228,11 +230,11 @@ class PythonPipelineSuite
         cond = flowProgressEvent =>
           flowProgressEvent.origin.sourceCodeLocation == Option(
             QueryOrigin(
-              language = Option(Python()),
-              filePath = Option("<string>"),
-              line = Option(42),
-              objectName = Option("spark_catalog.default.mv2"),
-              objectType = Option(QueryOriginType.Flow.toString))),
+              language = Some(Python),
+              filePath = Some("<string>"),
+              line = Some(42),
+              objectName = Some("spark_catalog.default.mv2"),
+              objectType = Some(QueryOriginType.Flow.toString))),
         expectedEventLevel = EventLevel.INFO)
 
       assertFlowProgressEvent(
@@ -242,11 +244,11 @@ class PythonPipelineSuite
         cond = flowProgressEvent =>
           flowProgressEvent.origin.sourceCodeLocation == Option(
             QueryOrigin(
-              language = Option(Python()),
-              filePath = Option("<string>"),
-              line = Option(46),
-              objectName = Option("spark_catalog.default.mv"),
-              objectType = Option(QueryOriginType.Flow.toString))),
+              language = Some(Python),
+              filePath = Some("<string>"),
+              line = Some(46),
+              objectName = Some("spark_catalog.default.mv"),
+              objectType = Some(QueryOriginType.Flow.toString))),
         expectedEventLevel = EventLevel.INFO)
     }
 
@@ -260,11 +262,11 @@ class PythonPipelineSuite
           cond = flowProgressEvent =>
             flowProgressEvent.origin.sourceCodeLocation == Option(
               QueryOrigin(
-                language = Option(Python()),
-                filePath = Option("<string>"),
-                line = Option(36),
-                objectName = Option("spark_catalog.default.table1"),
-                objectType = Option(QueryOriginType.Flow.toString))),
+                language = Some(Python),
+                filePath = Some("<string>"),
+                line = Some(36),
+                objectName = Some("spark_catalog.default.table1"),
+                objectType = Some(QueryOriginType.Flow.toString))),
           expectedEventLevel = EventLevel.INFO)
 
         assertFlowProgressEvent(
@@ -274,11 +276,11 @@ class PythonPipelineSuite
           cond = flowProgressEvent =>
             flowProgressEvent.origin.sourceCodeLocation == Option(
               QueryOrigin(
-                language = Option(Python()),
-                filePath = Option("<string>"),
-                line = Option(51),
-                objectName = Option("spark_catalog.default.standalone_flow1"),
-                objectType = Option(QueryOriginType.Flow.toString))),
+                language = Some(Python),
+                filePath = Some("<string>"),
+                line = Some(51),
+                objectName = Some("spark_catalog.default.standalone_flow1"),
+                objectType = Some(QueryOriginType.Flow.toString))),
           expectedEventLevel = EventLevel.INFO)
       }
   }
@@ -302,7 +304,7 @@ class PythonPipelineSuite
         |def a():
         |  return spark.range(5)
         |""".stripMargin)
-    val resolvedGraph = graph.resolve().validate()
+    val resolvedGraph = graph.resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
     assert(resolvedGraph.tables.size == 4)
     assert(resolvedGraph.resolvedFlows.size == 4)
   }
@@ -316,7 +318,7 @@ class PythonPipelineSuite
       |@dp.append_flow(target = "a")
       |def supplement():
       |  return spark.readStream.format("rate").load()
-      |""".stripMargin).resolve().validate()
+      |""".stripMargin).resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
 
     assert(graph.tables.map(_.identifier.table).toSet == Set("a"))
     assert(graph.resolvedFlows.size == 2)
@@ -377,7 +379,7 @@ class PythonPipelineSuite
       |@dp.table
       |def d():
       |  return spark.sql("SELECT * FROM STREAM src")
-      |""".stripMargin).resolve().validate()
+      |""".stripMargin).resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
 
     assert(
       graph.table.keySet == Set(
@@ -402,6 +404,76 @@ class PythonPipelineSuite
         Set(graphIdentifier("b"), graphIdentifier("d")))
   }
 
+  test("SPARK-60494: referencing internal datasets through DataFrame arguments of spark.sql") {
+    // `d` and `e` have the SQL with DataFrame arguments under another relation.
+    val unresolvedGraph = buildGraph("""
+      |@dp.materialized_view
+      |def src():
+      |  return spark.range(5)
+      |
+      |@dp.temporary_view
+      |def view_src():
+      |  return spark.range(5)
+      |
+      |@dp.materialized_view
+      |def a():
+      |  return spark.sql("SELECT * FROM {df}", df=spark.read.table("src"))
+      |
+      |@dp.table
+      |def b():
+      |  return spark.sql("SELECT * FROM {df}", df=spark.readStream.table("src"))
+      |
+      |@dp.materialized_view
+      |def c():
+      |  return spark.sql("SELECT * FROM {df}", df=spark.read.table("view_src"))
+      |
+      |@dp.materialized_view
+      |def d():
+      |  return spark.sql("SELECT * FROM {df}", df=spark.read.table("src")).where("id > 0")
+      |
+      |@dp.materialized_view
+      |def e():
+      |  inner = spark.sql("SELECT * FROM {df}", df=spark.read.table("src"))
+      |  return spark.sql("SELECT * FROM {x}", x=inner)
+      |""".stripMargin)
+    val graph = unresolvedGraph.resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
+
+    // dependency is properly tracked
+    Seq("a", "b", "d", "e").foreach { flowName =>
+      assert(graph.resolvedFlow(graphIdentifier(flowName)).inputs == Set(graphIdentifier("src")))
+    }
+    assert(graph.resolvedFlow(graphIdentifier("c")).inputs == Set(TableIdentifier("view_src")))
+    assert(!graph.resolvedFlow(graphIdentifier("a")).df.isStreaming)
+    assert(graph.resolvedFlow(graphIdentifier("b")).df.isStreaming)
+
+    val updateContext =
+      new PipelineUpdateContextImpl(unresolvedGraph, _ => (), storageRoot = storageRoot)
+    updateContext.pipelineExecution.runPipeline()
+    updateContext.pipelineExecution.awaitCompletion()
+    Seq("a", "b", "c", "e").foreach { table =>
+      assert(spark.table(table).collect().map(_.getLong(0)).toSet == (0L until 5L).toSet)
+    }
+    assert(spark.table("d").collect().map(_.getLong(0)).toSet == (1L until 5L).toSet)
+  }
+
+  test(
+    "SPARK-60494: referencing an internal dataset through DataFrame arguments of spark.sql " +
+      "tracks the dependency when its table already exists") {
+    // The table of `src` exists from a previous run of the pipeline.
+    sql("CREATE TABLE spark_catalog.default.src AS SELECT * FROM RANGE(5)")
+    val graph = buildGraph("""
+      |@dp.materialized_view
+      |def src():
+      |  return spark.range(5)
+      |
+      |@dp.materialized_view
+      |def a():
+      |  return spark.sql("SELECT * FROM {df}", df=spark.read.table("src"))
+      |""".stripMargin).resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
+
+    assert(graph.resolvedFlow(graphIdentifier("a")).inputs == Set(graphIdentifier("src")))
+  }
+
   test("referencing external datasets") {
     sql("CREATE TABLE spark_catalog.default.src AS SELECT * FROM RANGE(5)")
     val graph = buildGraph("""
@@ -424,7 +496,7 @@ class PythonPipelineSuite
         |@dp.table
         |def e():
         |  return spark.sql("SELECT * FROM STREAM spark_catalog.default.src")
-        |""".stripMargin).resolve().validate()
+        |""".stripMargin).resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
 
     assert(
       graph.tables.map(_.identifier).toSet == Set(
@@ -466,9 +538,13 @@ class PythonPipelineSuite
         |@dp.table
         |def e():
         |  return spark.sql("SELECT * FROM STREAM src")
-        |""".stripMargin).resolve()
+        |
+        |@dp.materialized_view
+        |def f():
+        |  return spark.sql("SELECT * FROM {df}", df=spark.read.table("src"))
+        |""".stripMargin).resolve(sessionCaseSensitive)
 
-    assert(graph.resolutionFailedFlows.size == 5)
+    assert(graph.resolutionFailedFlows.size == 6)
     graph.resolutionFailedFlows.foreach { flow =>
       assert(flow.failure.head.getMessage.contains("[TABLE_OR_VIEW_NOT_FOUND]"))
       assert(flow.failure.head.getMessage.contains("`src`"))
@@ -496,7 +572,7 @@ class PythonPipelineSuite
         |@dp.table
         |def e():
         |  return spark.sql("SELECT * FROM STREAM spark_catalog.default.src")
-        |""".stripMargin).resolve()
+        |""".stripMargin).resolve(sessionCaseSensitive)
     assert(graph.resolutionFailedFlows.size == 5)
     graph.resolutionFailedFlows.foreach { flow =>
       assert(flow.failure.head.getMessage.contains("[TABLE_OR_VIEW_NOT_FOUND]"))
@@ -517,7 +593,7 @@ class PythonPipelineSuite
         |@dp.materialized_view
         |def mv_from_read_table_df():
         |  return read_table_df
-        |""".stripMargin).resolve().validate()
+        |""".stripMargin).resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
 
     assert(
       graph.resolvedFlows.map(_.identifier).toSet == Set(
@@ -541,7 +617,7 @@ class PythonPipelineSuite
         |def mv_from_read_table_df():
         |  return read_table_df
         |
-        |""".stripMargin).resolve().validate()
+        |""".stripMargin).resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
     assert(
       graph.resolvedFlows.map(_.identifier).toSet == Set(
         graphIdentifier("mv_from_read_table_df"),
@@ -608,7 +684,7 @@ class PythonPipelineSuite
          |@dp.table(name = "schema_b.st_2")
          |def irrelevant_3():
          |  return spark.readStream.format("rate").load()
-         |""".stripMargin).resolve()
+         |""".stripMargin).resolve(sessionCaseSensitive)
 
     // validate these dataset are properly fully qualified
     assert(
@@ -659,7 +735,7 @@ class PythonPipelineSuite
            |@dp.table(name = "some_catalog.some_schema.st")
            |def irrelevant_2():
            |  return spark.readStream.format("rate").load()
-           |""".stripMargin).resolve()
+           |""".stripMargin).resolve(sessionCaseSensitive)
     }
     assert(graphTry.isSuccess)
     assert(
@@ -689,7 +765,7 @@ class PythonPipelineSuite
          |@dp.temporary_view(name= "view_3")
          |def irrelevant_2():
          |  return spark.read.table("view_1")
-         |""".stripMargin).resolve()
+         |""".stripMargin).resolve(sessionCaseSensitive)
     // views are temporary views, so they're not fully qualified.
     assert(
       Set("view_1", "view_2", "view_3").subsetOf(
@@ -725,7 +801,7 @@ class PythonPipelineSuite
            |@dp.append_flow(target = "default.a")
            |def supplement():
            |  return spark.readStream.format("rate").load()
-           |""".stripMargin).resolve().validate()
+           |""".stripMargin).resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
 
     assert(graph.tables.map(_.identifier) == Seq(graphIdentifier("a")))
     assert(
@@ -894,8 +970,8 @@ class PythonPipelineSuite
         |def table_with_string_schema():
         |    return spark.range(5).withColumn("name", lit("test"))
         |""".stripMargin)
-      .resolve()
-      .validate()
+      .resolve(sessionCaseSensitive)
+      .validate(sessionCaseSensitive)
 
     assert(graph.flows.size == 1)
     assert(graph.tables.size == 1)
@@ -917,8 +993,8 @@ class PythonPipelineSuite
         |def table_with_struct_schema():
         |    return spark.range(5).withColumn("name", lit("test"))
         |""".stripMargin)
-      .resolve()
-      .validate()
+      .resolve(sessionCaseSensitive)
+      .validate(sessionCaseSensitive)
 
     assert(graph.flows.size == 1)
     assert(graph.tables.size == 1)
@@ -936,9 +1012,9 @@ class PythonPipelineSuite
         |def table_with_wrong_schema():
         |    return spark.range(5).withColumn("wrong_column", lit("test"))
         |""".stripMargin)
-      .resolve()
+      .resolve(sessionCaseSensitive)
 
-    val ex = intercept[AnalysisException] { graph.validate() }
+    val ex = intercept[AnalysisException] { graph.validate(sessionCaseSensitive) }
     assert(ex.getMessage.contains("has a user-specified schema that is incompatible"))
     assert(ex.getMessage.contains("table_with_wrong_schema"))
   }
@@ -955,9 +1031,9 @@ class PythonPipelineSuite
         |def table_with_wrong_struct_schema():
         |    return spark.range(5).withColumn("different_column", lit("test"))
         |""".stripMargin)
-      .resolve()
+      .resolve(sessionCaseSensitive)
 
-    val ex = intercept[AnalysisException] { graph.validate() }
+    val ex = intercept[AnalysisException] { graph.validate(sessionCaseSensitive) }
     assert(ex.getMessage.contains("has a user-specified schema that is incompatible"))
     assert(ex.getMessage.contains("table_with_wrong_struct_schema"))
   }
@@ -967,6 +1043,20 @@ class PythonPipelineSuite
     graph.flows
       .collectFirst { case f: AutoCdcFlow => f }
       .getOrElse(fail(s"Expected an AutoCdcFlow in the graph, got: ${graph.flows}"))
+  }
+
+  /**
+   * Builds and resolves the graph, returning the resolved [[AutoCdcMergeFlow]]. Unlike
+   * [[buildAutoCdcFlow]], this exercises the flow analysis that rejects invalid change args (e.g.
+   * an ignore-null column that is also a key), so a test that asserts on the resolved flow is
+   * guaranteed to describe a configuration the flow accepts.
+   */
+  private def resolveAutoCdcMergeFlow(pipelineSource: String): AutoCdcMergeFlow = {
+    val graph = buildGraph(pipelineSource).resolve(sessionCaseSensitive)
+    graph.resolvedFlow(graphIdentifier("target")) match {
+      case f: AutoCdcMergeFlow => f
+      case other => fail(s"Expected an AutoCdcMergeFlow, got: $other")
+    }
   }
 
   test("AutoCDC API: minimal flow registers an AutoCdcFlow with default name and SCD1 default") {
@@ -1082,6 +1172,78 @@ class PythonPipelineSuite
         ColumnSelection.ExcludeColumns(Seq(UnqualifiedColumnName("timestamp")))))
   }
 
+  test(
+    "AutoCDC API: ignore_null_updates=True is forwarded as an all-columns ignore-null " +
+      "selection") {
+    val flow = resolveAutoCdcMergeFlow("""
+        |@dp.table
+        |def src():
+        |  return spark.readStream.format("rate").load()
+        |
+        |dp.create_streaming_table("target")
+        |
+        |dp.create_auto_cdc_flow(
+        |    target = "target",
+        |    source = "src",
+        |    keys = ["value"],
+        |    sequence_by = "timestamp",
+        |    ignore_null_updates = True,
+        |)
+        |""".stripMargin)
+
+    // "All columns" is an ExcludeColumns selection with an empty list.
+    assert(
+      flow.changeArgs.ignoreNullSelection.contains(ColumnSelection.ExcludeColumns(Seq.empty)))
+  }
+
+  test("AutoCDC API: ignore_null_updates_column_list is forwarded as IncludeColumns") {
+    // Ignore-null include columns must be non-key payload columns, so the source adds one.
+    val flow = resolveAutoCdcMergeFlow("""
+        |@dp.table
+        |def src():
+        |  return (
+        |    spark.readStream.format("rate").load()
+        |    .selectExpr("value", "timestamp", "value + 1 AS payload")
+        |  )
+        |
+        |dp.create_streaming_table("target")
+        |
+        |dp.create_auto_cdc_flow(
+        |    target = "target",
+        |    source = "src",
+        |    keys = ["value"],
+        |    sequence_by = "timestamp",
+        |    ignore_null_updates_column_list = ["payload"],
+        |)
+        |""".stripMargin)
+
+    assert(
+      flow.changeArgs.ignoreNullSelection.contains(
+        ColumnSelection.IncludeColumns(Seq(UnqualifiedColumnName("payload")))))
+  }
+
+  test("AutoCDC API: ignore_null_updates_except_column_list is forwarded as ExcludeColumns") {
+    val flow = resolveAutoCdcMergeFlow("""
+        |@dp.table
+        |def src():
+        |  return spark.readStream.format("rate").load()
+        |
+        |dp.create_streaming_table("target")
+        |
+        |dp.create_auto_cdc_flow(
+        |    target = "target",
+        |    source = "src",
+        |    keys = ["value"],
+        |    sequence_by = "timestamp",
+        |    ignore_null_updates_except_column_list = ["timestamp"],
+        |)
+        |""".stripMargin)
+
+    assert(
+      flow.changeArgs.ignoreNullSelection.contains(
+        ColumnSelection.ExcludeColumns(Seq(UnqualifiedColumnName("timestamp")))))
+  }
+
   test("AutoCDC API: explicit `name` is honored as the flow identifier") {
     val flow = buildAutoCdcFlow("""
         |@dp.table
@@ -1101,6 +1263,26 @@ class PythonPipelineSuite
 
     assert(flow.identifier == graphIdentifier("my_flow"))
     assert(flow.destinationIdentifier == graphIdentifier("target"))
+  }
+
+  test("AutoCDC API: spark_conf is forwarded to the flow's sqlConf") {
+    val flow = buildAutoCdcFlow("""
+        |@dp.table
+        |def src():
+        |  return spark.readStream.format("rate").load()
+        |
+        |dp.create_streaming_table("target")
+        |
+        |dp.create_auto_cdc_flow(
+        |    target = "target",
+        |    source = "src",
+        |    keys = ["value"],
+        |    sequence_by = "timestamp",
+        |    spark_conf = {"spark.sql.shuffle.partitions": "8"},
+        |)
+        |""".stripMargin)
+
+    assert(flow.sqlConf == Map("spark.sql.shuffle.partitions" -> "8"))
   }
 
   test("AutoCDC API: multi-part `keys` column is rejected at flow registration") {
@@ -1185,7 +1367,7 @@ class PythonPipelineSuite
         |    keys = ["value"],
         |    sequence_by = "timestamp",
         |)
-        |""".stripMargin).resolve()
+        |""".stripMargin).resolve(sessionCaseSensitive)
 
     val resolvedFlow = graph.resolvedFlow(graphIdentifier("target"))
     assert(resolvedFlow.inputs == Set(graphIdentifier("src")))
@@ -1214,7 +1396,8 @@ class PythonPipelineSuite
         |""".stripMargin,
       defaultCatalog = Some("my_catalog"),
       defaultDatabase = Some("my_db"),
-      setupSql = Some("CREATE NAMESPACE IF NOT EXISTS my_catalog.my_db")).resolve()
+      setupSql = Some("CREATE NAMESPACE IF NOT EXISTS my_catalog.my_db"))
+      .resolve(sessionCaseSensitive)
 
     val resolvedFlow =
       graph.resolvedFlow(TableIdentifier("target", Some("my_db"), Some("my_catalog")))
@@ -1237,7 +1420,7 @@ class PythonPipelineSuite
         |    keys = ["value"],
         |    sequence_by = "timestamp",
         |)
-        |""".stripMargin).resolve()
+        |""".stripMargin).resolve(sessionCaseSensitive)
 
     val targetIdent = TableIdentifier("target", Some("some_schema"), Some("some_catalog"))
     val srcIdent = TableIdentifier("src", Some("some_schema"), Some("some_catalog"))
@@ -1268,10 +1451,10 @@ class PythonPipelineSuite
   }
 
   test("AutoCDC API: specifying both column_list and except_column_list is rejected") {
-    // The Python create_auto_cdc_flow API does not currently enforce the "at most one" contract
-    // client-side, so the proto carries both lists to the server, where the structured error is
-    // raised. If/when a Python-side check is added, this test guards against the server-side
-    // defense being silently bypassed.
+    // The Python create_auto_cdc_flow API rejects the "at most one" violation client-side with a
+    // CANNOT_SET_TOGETHER PySparkValueError, so the request never reaches the server. The
+    // server-side defense (AUTOCDC_BOTH_COLUMN_LIST_AND_EXCEPT_COLUMN_LIST) is exercised directly
+    // against a raw proto in SparkDeclarativePipelinesServerSuite.
     val ex = intercept[RuntimeException] {
       buildGraph("""
           |@dp.table
@@ -1290,7 +1473,7 @@ class PythonPipelineSuite
           |)
           |""".stripMargin)
     }
-    assert(ex.getMessage.contains("AUTOCDC_BOTH_COLUMN_LIST_AND_EXCEPT_COLUMN_LIST"))
+    assert(ex.getMessage.contains("CANNOT_SET_TOGETHER"))
   }
 
   test("AutoCDC API: registered flow survives graph resolution and validation end-to-end") {
@@ -1309,7 +1492,7 @@ class PythonPipelineSuite
         |    apply_as_deletes = "value % 2 = 0",
         |    column_list = ["value", "timestamp"],
         |)
-        |""".stripMargin).resolve().validate()
+        |""".stripMargin).resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
 
     val resolvedFlow = graph.resolvedFlow(graphIdentifier("target"))
     assert(resolvedFlow.isInstanceOf[AutoCdcMergeFlow])
@@ -1321,6 +1504,106 @@ class PythonPipelineSuite
       mergeFlow.changeArgs.columnSelection.contains(ColumnSelection.IncludeColumns(
         Seq(UnqualifiedColumnName("value"), UnqualifiedColumnName("timestamp")))))
     assert(mergeFlow.changeArgs.storedAsScdType == ScdType.Type1)
+  }
+
+  // SCD2 flows are only asserted at registration (via buildAutoCdcFlow) rather than through
+  // resolve().validate(): the engine's SCD2 execution path is still landing in a parallel
+  // workstream and rejects SCD2 during graph analysis. These tests pin the API-to-ChangeArgs
+  // contract those changes plug into.
+  test("AutoCDC API: SCD2 with track_history_column_list forwards to ChangeArgs") {
+    val flow = buildAutoCdcFlow("""
+        |@dp.table
+        |def src():
+        |  return spark.readStream.format("rate").load()
+        |
+        |dp.create_streaming_table("target")
+        |
+        |dp.create_auto_cdc_flow(
+        |    target = "target",
+        |    source = "src",
+        |    keys = ["value"],
+        |    sequence_by = "timestamp",
+        |    stored_as_scd_type = 2,
+        |    track_history_column_list = ["value"],
+        |)
+        |""".stripMargin)
+
+    assert(flow.changeArgs.storedAsScdType == ScdType.Type2)
+    assert(
+      flow.changeArgs.trackHistorySelection.contains(
+        ColumnSelection.IncludeColumns(Seq(UnqualifiedColumnName("value")))))
+  }
+
+  test("AutoCDC API: SCD2 with track_history_except_column_list forwards to ChangeArgs") {
+    val flow = buildAutoCdcFlow("""
+        |@dp.table
+        |def src():
+        |  return spark.readStream.format("rate").load()
+        |
+        |dp.create_streaming_table("target")
+        |
+        |dp.create_auto_cdc_flow(
+        |    target = "target",
+        |    source = "src",
+        |    keys = ["value"],
+        |    sequence_by = "timestamp",
+        |    stored_as_scd_type = 2,
+        |    track_history_except_column_list = ["timestamp"],
+        |)
+        |""".stripMargin)
+
+    assert(flow.changeArgs.storedAsScdType == ScdType.Type2)
+    assert(
+      flow.changeArgs.trackHistorySelection.contains(
+        ColumnSelection.ExcludeColumns(Seq(UnqualifiedColumnName("timestamp")))))
+  }
+
+  test("AutoCDC API: SCD2 without track-history columns leaves selection unset") {
+    val flow = buildAutoCdcFlow("""
+        |@dp.table
+        |def src():
+        |  return spark.readStream.format("rate").load()
+        |
+        |dp.create_streaming_table("target")
+        |
+        |dp.create_auto_cdc_flow(
+        |    target = "target",
+        |    source = "src",
+        |    keys = ["value"],
+        |    sequence_by = "timestamp",
+        |    stored_as_scd_type = 2,
+        |)
+        |""".stripMargin)
+
+    assert(flow.changeArgs.storedAsScdType == ScdType.Type2)
+    assert(flow.changeArgs.trackHistorySelection.isEmpty)
+  }
+
+  test("AutoCDC API: specifying both track_history column lists is rejected") {
+    // The Python create_auto_cdc_flow API rejects the "at most one" violation client-side with a
+    // CANNOT_SET_TOGETHER PySparkValueError, so the request never reaches the server. The
+    // server-side defense (AUTOCDC_BOTH_TRACK_HISTORY_COLUMN_LIST_AND_EXCEPT_COLUMN_LIST) is
+    // exercised directly against a raw proto in SparkDeclarativePipelinesServerSuite.
+    val ex = intercept[RuntimeException] {
+      buildGraph("""
+          |@dp.table
+          |def src():
+          |  return spark.readStream.format("rate").load()
+          |
+          |dp.create_streaming_table("target")
+          |
+          |dp.create_auto_cdc_flow(
+          |    target = "target",
+          |    source = "src",
+          |    keys = ["value"],
+          |    sequence_by = "timestamp",
+          |    stored_as_scd_type = 2,
+          |    track_history_column_list = ["value"],
+          |    track_history_except_column_list = ["timestamp"],
+          |)
+          |""".stripMargin)
+    }
+    assert(ex.getMessage.contains("CANNOT_SET_TOGETHER"))
   }
 
   /**
@@ -1419,13 +1702,25 @@ class PythonPipelineSuite
   private val unsupportedSqlCommandList: Seq[String] = Seq(
     "SET CATALOG some_catalog",
     "USE SCHEMA some_schema",
+    "USE SCHEMA IDENTIFIER('some_' || 'schema')",
     "SET `test_conf` = `true`",
     "CREATE TABLE some_table (id INT)",
+    "EXECUTE IMMEDIATE 'CREATE TABLE some_table (id INT)'",
     "CREATE VIEW some_view AS SELECT * FROM some_table",
+    "CREATE TEMPORARY VIEW IDENTIFIER('some_view') AS SELECT 1",
     "INSERT INTO some_table VALUES (1)",
+    "WITH v AS (SELECT 1 AS id) INSERT INTO some_table SELECT * FROM v",
+    "WITH v AS (SELECT 1 AS id) MERGE INTO some_table t USING v ON t.id = v.id " +
+      "WHEN MATCHED THEN DELETE",
+    "WITH v AS (SELECT 1 AS id) UPDATE some_table SET id = 2 WHERE id IN (SELECT id FROM v)",
+    "WITH v AS (SELECT 1 AS id) DELETE FROM some_table WHERE id IN (SELECT id FROM v)",
+    "FROM some_view INSERT INTO some_table SELECT * INSERT INTO some_new_table SELECT *",
+    "WITH v AS (SELECT 1 AS id) FROM v INSERT INTO some_table SELECT * " +
+      "INSERT INTO some_new_table SELECT *",
     "ALTER TABLE some_table RENAME TO some_new_table",
     "CREATE NAMESPACE some_namespace",
     "DROP VIEW some_view",
+    "CALL some_catalog.some_schema.some_procedure()",
     "CREATE MATERIALIZED VIEW some_view AS SELECT * FROM some_table",
     "CREATE STREAMING TABLE some_table AS SELECT * FROM some_table")
 
@@ -1463,12 +1758,16 @@ class PythonPipelineSuite
     "SHOW TBLPROPERTIES spark_catalog.default.src",
     "SHOW NAMESPACES",
     "SHOW COLUMNS FROM spark_catalog.default.src",
+    "SHOW COLUMNS FROM IDENTIFIER('spark_catalog.default.' || 'src')",
     "SHOW FUNCTIONS",
     "SHOW VIEWS",
     "SHOW CATALOGS",
     "SHOW CREATE TABLE spark_catalog.default.src",
     "SELECT * FROM RANGE(5)",
-    "SELECT * FROM spark_catalog.default.src")
+    "SELECT * FROM spark_catalog.default.src",
+    "TABLE IDENTIFIER('spark_catalog.default.' || 'src')",
+    "WITH v AS (SELECT * FROM spark_catalog.default.src) SELECT * FROM v",
+    "SELECT * FROM RANGE(5) UNION ALL SELECT * FROM spark_catalog.default.src")
 
   gridTest("Supported SQL command outside query function should work")(supportedSqlCommandList) {
     supportedSqlCommand =>

@@ -19,8 +19,8 @@
 
 """
 Reports which apache/spark branches a pull request was merged to, so the caller does
-not have to reason about it by hand (see the "Checking PR Merge Status" section of
-AGENTS.md for why this is non-obvious):
+not have to reason about it by hand (see the merge-status notes that `AGENTS.md` points
+to for why this is non-obvious):
 
     $ dev/pr_merge_status.py 56356
     PR #56356 (base master): [SPARK-57295][SQL] Make database location validation ...
@@ -30,12 +30,14 @@ AGENTS.md for why this is non-obvious):
 
 Spark merges with dev/merge_spark_pr.py rather than the GitHub button, so a merged PR
 shows up as "Closed" (not "Merged") with empty merge metadata, and backports are plain
-cherry-pick pushes. This script does not rely on that metadata. The merge script writes
-a closing trailer "Closes #<pr> from <author>/<branch>" into the master commit, and
-every cherry-pick of it to a maintenance branch retains that trailer; the script finds
-the commits carrying it and reports each branch that contains one. It reports the
-mechanical facts only -- whether a change *should* have been backported is a judgement
-call and is NOT made here.
+cherry-pick pushes or backport PRs that the merge script merges. This script does not rely
+on that metadata. The merge script writes a closing trailer "Closes #<pr> from
+<author>/<branch>" into the master commit, and every cherry-pick of it to a maintenance
+branch retains that trailer. A backport PR keeps the original's trailer and adds
+"Backport-PR: #<backport-pr>", so it is found by that number and counts for the original too.
+The script finds the commits carrying either trailer and reports each branch that contains
+one. It reports the mechanical facts only -- whether a change *should* have been backported
+is a judgement call and is NOT made here.
 
 It first asks GitHub (via the `gh` CLI) whether the PR is open: an open PR cannot have
 merged anywhere, so it returns immediately without touching git. Otherwise it fetches
@@ -59,6 +61,14 @@ Usage: dev/pr_merge_status.py <pr-number> [--all-branches]
 import re
 import subprocess
 import sys
+
+# Shared with dev/merge_spark_pr.py so the two committer tools cannot disagree about where a
+# PR landed. Importable because Python puts this script's own directory first on sys.path.
+from spark_merge_footer import (
+    backport_pr_trailer,
+    branches_with_merge_footer,
+    merge_footer_trailer,
+)
 
 REPO = "apache/spark"
 
@@ -177,38 +187,6 @@ def fetch_branches(remote):
         )
 
 
-def commits_with_trailer(trailer, remote):
-    """Returns the full SHAs of commits on `remote`'s branches whose message contains
-    `trailer`. Scoping to the one remote (rather than `--all`) keeps fork refs and tags
-    from adding noise or walk cost."""
-    out = git("log", "--remotes=%s" % remote, "--fixed-strings", "--grep", trailer, "--format=%H")
-    return list(dict.fromkeys(out.split()))
-
-
-def official_branches_containing(commit, remote):
-    """Returns the `remote` branch names (e.g. 'master', 'branch-4.x') that contain
-    `commit`, ignoring the remote's HEAD alias and any non-branch refs."""
-    out = git(
-        "for-each-ref",
-        "--contains",
-        commit,
-        "--format=%(refname:short)",
-        "refs/remotes/%s/" % remote,
-    )
-    prefix = remote + "/"
-    branches = set()
-    for ref in out.splitlines():
-        # Real branches are "<remote>/<branch>"; the remote's HEAD symref shortens to the
-        # bare remote name (e.g. "upstream") -- skip anything without the "<remote>/" prefix,
-        # and the explicit "<remote>/HEAD" form for good measure.
-        if not ref.startswith(prefix):
-            continue
-        name = ref[len(prefix) :]
-        if name != "HEAD":
-            branches.add(name)
-    return branches
-
-
 def display_key(name):
     """Sorts `master` first, then branch-<major>.<minor> ascending, with branch-<N>.x
     (the active dev line for the next feature release) after its numeric siblings."""
@@ -222,6 +200,23 @@ def display_key(name):
 
 
 def main():
+    """Prints where the PR in argv landed.
+
+    A closed PR with no commit carrying either trailer is reported as not merged:
+
+    >>> from unittest.mock import patch
+    >>> with (
+    ...     patch.object(sys, "argv", ["pr_merge_status.py", "5"]),
+    ...     patch.dict(main.__globals__, gh=lambda *a, **k: "closed\\tmaster\\tTitle\\n",
+    ...                detect_remote=lambda: "up", fetch_branches=lambda remote: None,
+    ...                latest_major=lambda remote: 4,
+    ...                branches_with_merge_footer=lambda pr, remote, run: {}),
+    ... ):
+    ...     main()  # doctest: +NORMALIZE_WHITESPACE
+    PR #5 (base master): Title
+    closed without merging -- no "Closes #5 from " or "Backport-PR: #5" commit found
+    (rejected or superseded).
+    """
     args = sys.argv[1:]
     all_branches = "--all-branches" in args
     rest = [a for a in args if a != "--all-branches"]
@@ -257,19 +252,25 @@ def main():
     # its merge there, since a merge always lands on the base branch.
     majors = {m for m in (latest_major(remote), branch_major(base)) if m is not None}
 
-    trailer = "Closes #%s from " % pr
-    landed = {}
-    for commit in commits_with_trailer(trailer, remote):
-        for branch in official_branches_containing(commit, remote):
-            if all_branches or is_relevant(branch, majors):
-                landed[branch] = commit[:11]
+    # The shared reader consumes local remote-tracking refs only, so fetch_branches above is
+    # what refreshes them -- best-effort, since it warns and continues on a failed fetch,
+    # leaving the refs possibly stale (a recently merged PR could look unmerged).
+    all_landed = branches_with_merge_footer(pr, remote, lambda args: git(*args))
+    landed = {
+        branch: commit[:11]
+        for branch, commit in all_landed.items()
+        if all_branches or is_relevant(branch, majors)
+    }
 
     if landed:
         print("merged: yes")
         for branch in sorted(landed, key=display_key):
             print("  %-12s %s" % (branch, landed[branch]))
     else:
-        print('closed without merging -- no "%s" commit found (rejected or superseded).' % trailer)
+        print(
+            'closed without merging -- no "%s" or "%s" commit found (rejected or superseded).'
+            % (merge_footer_trailer(pr), backport_pr_trailer(pr))
+        )
 
 
 if __name__ == "__main__":

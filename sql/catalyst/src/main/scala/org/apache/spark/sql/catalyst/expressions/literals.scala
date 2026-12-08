@@ -171,7 +171,7 @@ object Literal {
       case _: DayTimeIntervalType if v.isInstanceOf[Duration] =>
         Literal(CatalystTypeConverters.createToCatalystConverter(dataType)(v), dataType)
       case _: ObjectType => Literal(v, dataType)
-      case _: CharType | _: VarcharType if SQLConf.get.preserveCharVarcharTypeInfo =>
+      case _: CharType | _: VarcharType if SQLConf.get.charVarcharFirstClassTypes =>
         Literal(CatalystTypeConverters.createToCatalystConverter(dataType)(v), dataType)
       case _ if requiresSchemaAwareNanosConversion(dataType, v) =>
         Literal(CatalystTypeConverters.createToCatalystConverter(dataType)(v), dataType)
@@ -301,6 +301,60 @@ object Literal {
   }
 
   /**
+   * The size in bytes of a literal `value` of the given `dataType`, or `None` when it cannot be
+   * determined reliably. The result is a safe upper bound, never an under-estimate, so callers can
+   * use it to bound memory:
+   *   - a fixed-length type reports its `defaultSize` (exact);
+   *   - a null `value` reports the type's `defaultSize`;
+   *   - a variable-length type whose real payload size is known (string / binary, or an array /
+   *     map / struct all of whose elements are measurable) reports that real size;
+   *   - any other type (e.g. variant) returns `None`.
+   */
+  private[expressions] def valueSizeInBytes(value: Any, dataType: DataType): Option[Int] = {
+    if (value == null || UnsafeRow.isFixedLength(dataType)) {
+      return Some(dataType.defaultSize)
+    }
+    PhysicalDataType(dataType) match {
+      case _: PhysicalCalendarIntervalType => Some(CalendarIntervalType.defaultSize)
+      case _: PhysicalStringType => Some(value.asInstanceOf[UTF8String].numBytes())
+      case PhysicalBinaryType => Some(value.asInstanceOf[Array[Byte]].length)
+      case _: PhysicalBinaryViewType => Some(value.asInstanceOf[BinaryView].numBytes())
+      case PhysicalArrayType(et, _) =>
+        val array = value.asInstanceOf[ArrayData]
+        var size = 0
+        var i = 0
+        while (i < array.numElements()) {
+          valueSizeInBytes(array.get(i, et), et) match {
+            case Some(elementSize) => size += elementSize
+            case None => return None
+          }
+          i += 1
+        }
+        Some(size)
+      case PhysicalMapType(kt, vt, _) =>
+        val map = value.asInstanceOf[MapData]
+        for {
+          keySize <- valueSizeInBytes(map.keyArray(), ArrayType(kt))
+          valueSize <- valueSizeInBytes(map.valueArray(), ArrayType(vt))
+        } yield keySize + valueSize
+      case st: PhysicalStructType =>
+        val row = value.asInstanceOf[InternalRow]
+        var size = 0
+        var i = 0
+        while (i < st.fields.length) {
+          val fieldType = st.fields(i).dataType
+          valueSizeInBytes(if (row.isNullAt(i)) null else row.get(i, fieldType), fieldType) match {
+            case Some(fieldSize) => size += fieldSize
+            case None => return None
+          }
+          i += 1
+        }
+        Some(size)
+      case _ => None
+    }
+  }
+
+  /**
    * Inverse of [[Literal.sql]]
    */
   def fromSQL(sql: String): Expression = {
@@ -314,6 +368,21 @@ object Literal {
         assert(!u.isInternal)
         FunctionRegistry.builtin.lookupFunction(
           FunctionIdentifier(u.nameParts.head), u.arguments)
+    }
+  }
+
+  /**
+   * Pads the fraction of a formatted time or timestamp `ts` with trailing zeros to `precision`
+   * digits, as the parser takes the precision of a literal from its fraction digits. A fraction
+   * with more digits is returned as is.
+   */
+  private[catalyst] def padToNanosPrecision(ts: String, precision: Int): String = {
+    val dotIdx = ts.indexOf('.')
+    if (dotIdx < 0) {
+      ts + "." + "0" * precision
+    } else {
+      val fracLen = ts.length - dotIdx - 1
+      if (fracLen < precision) ts + "0" * (precision - fracLen) else ts
     }
   }
 }
@@ -450,6 +519,12 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
 
   override def nullable: Boolean = value == null
 
+  /**
+   * The size in bytes of this literal's value as a safe upper bound, or `None` when it cannot be
+   * determined reliably. See [[Literal.valueSizeInBytes]] for the exact contract.
+   */
+  lazy val valueSizeInBytes: Option[Int] = Literal.valueSizeInBytes(value, dataType)
+
   private def timeZoneId = DateTimeUtils.getZoneId(SQLConf.get.sessionLocalTimeZone)
 
   override lazy val treePatternBits: BitSet = {
@@ -484,6 +559,8 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
           toDayTimeIntervalString(value.asInstanceOf[Long], ANSI_STYLE, startField, endField)
         case YearMonthIntervalType(startField, endField) =>
           toYearMonthIntervalString(value.asInstanceOf[Int], ANSI_STYLE, startField, endField)
+        case _: FileType =>
+          TypeOps(dataType).get.format(value)
         case _ =>
           other.toString
       }
@@ -576,19 +653,6 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
     }
   }
 
-  private def padToNanosPrecision(ts: String, precision: Int): String = {
-    val dotIdx = ts.indexOf('.')
-    if (dotIdx < 0) {
-      ts + "." + "0" * precision
-    } else {
-      val fracLen = ts.length - dotIdx - 1
-      // fracLen can never exceed precision: formatNanos/formatWithoutTimeZoneNanos truncate
-      // the value to `precision` digits before formatting, and the fractionFormatter only
-      // strips trailing zeros (never adds digits); the else branch handles fracLen == precision.
-      if (fracLen < precision) ts + "0" * (precision - fracLen) else ts
-    }
-  }
-
   override def sql: String = (value, dataType) match {
     case (_, NullType | _: ArrayType | _: MapType | _: StructType) if value == null => "NULL"
     case _ if value == null => s"CAST(NULL AS ${dataType.sql})"
@@ -628,6 +692,13 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
     case (v: Decimal, t: DecimalType) => s"${v}BD"
     case (v: Int, DateType) =>
       s"DATE '$toString'"
+    // The parser derives TIME(7)..TIME(9) from the number of fractional digits (6 or fewer give
+    // TIME(6)), so render exactly `precision` digits: truncate the value like formatNanos does
+    // for the nanosecond timestamps, and pad back the trailing zeros the formatter strips.
+    case (v: Long, t: TimeType) if t.precision > TimeType.MICROS_PRECISION =>
+      val truncated = DateTimeUtils.truncateTimeToPrecision(v, t.precision)
+      val time = new FractionTimeFormatter().format(truncated)
+      s"TIME '${Literal.padToNanosPrecision(time, t.precision)}'"
     case (_: Long, _: TimeType) =>
       s"TIME '$toString'"
     case (v: Long, TimestampType) =>
@@ -637,9 +708,9 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
     // toString strips trailing zeros (display-only); pad back to exactly `precision` digits
     // here so the SQL literal round-trips correctly through the parser.
     case (_: TimestampNanosVal, t: TimestampNTZNanosType) =>
-      s"TIMESTAMP_NTZ '${padToNanosPrecision(toString, t.precision)}'"
+      s"TIMESTAMP_NTZ '${Literal.padToNanosPrecision(toString, t.precision)}'"
     case (_: TimestampNanosVal, t: TimestampLTZNanosType) =>
-      s"TIMESTAMP_LTZ '${padToNanosPrecision(toString, t.precision)}'"
+      s"TIMESTAMP_LTZ '${Literal.padToNanosPrecision(toString, t.precision)}'"
     case (i: CalendarInterval, CalendarIntervalType) =>
       s"INTERVAL '${i.toString}'"
     case (v: Array[Byte], BinaryType) => s"X'${HexFormat.of().withUpperCase().formatHex(v)}'"
@@ -673,6 +744,8 @@ case class Literal (value: Any, dataType: DataType) extends LeafExpression {
         }
       s"MAP(${keysAndValues.mkString(", ")})"
     case (v: VariantVal, variantType: VariantType) => s"PARSE_JSON('${v.toJson(timeZoneId)}')"
+    // FILE has no literal syntax; render the form of its SQL value, as for display.
+    case (_, ft: FileType) => TypeOps(ft).get.toSQLValue(value)
     case _ => value.toString
   }
 }

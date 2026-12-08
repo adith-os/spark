@@ -125,7 +125,9 @@ public class V2ExpressionSQLBuilder {
         case "IN" -> {
           Expression[] expressions = e.children();
           List<String> children = expressionsToStringList(expressions, 1, expressions.length - 1);
-          yield visitIn(build(expressions[0]), children);
+          // IN needs the same operand grouping as IS NULL: without it, NOT a IN (...)
+          // means NOT (a IN (...)) rather than (NOT a) IN (...).
+          yield visitIn(visitIsNullOperand(expressions[0]), children);
         }
         case "IS_NULL" -> visitIsNull(visitIsNullOperand(e.children()[0]));
         case "IS_NOT_NULL" -> visitIsNotNull(visitIsNullOperand(e.children()[0]));
@@ -211,7 +213,7 @@ public class V2ExpressionSQLBuilder {
     return joinListToString(list, ", ", v + " IN (", ")");
   }
 
-  // The binary comparison operators, kept in one place so build, visitIsNullOperand and
+  // The binary comparison operators, kept in one place so build, isNullOperandNeedsParens and
   // dialect overrides stay in sync.
   protected boolean isBinaryComparisonOperator(String name) {
     return switch (name) {
@@ -220,10 +222,25 @@ public class V2ExpressionSQLBuilder {
     };
   }
 
-  // Parenthesize a binary comparison operand so `col = 'x' IS NULL` renders as
-  // `(col = 'x') IS NULL`. Dialects such as Snowflake bind IS NULL tighter than =.
+  // Operators whose rendered SQL is NOT a self-delimiting primary and therefore must be
+  // parenthesized before a trailing IS [NOT] NULL: binary comparisons (per SPARK-57243) plus IN,
+  // the boolean connectives, LIKE-family, and arithmetic. Function calls, CASE and CAST already
+  // render self-delimited (`f(...)`, `CASE ... END`, `CAST(...)`), so they are intentionally left
+  // unwrapped to avoid needlessly changing the generated SQL for cases that were already valid.
+  protected boolean isNullOperandNeedsParens(String name) {
+    return isBinaryComparisonOperator(name) || switch (name) {
+      case "IN", "NOT", "AND", "OR", "STARTS_WITH", "ENDS_WITH", "CONTAINS",
+           "+", "-", "*", "/", "%", "&", "|", "^", "~" -> true;
+      default -> false;
+    };
+  }
+
+  // Parenthesize an operand of IS [NOT] NULL whose rendered SQL is not self-delimiting, so
+  // `col = 'x' IS NULL` renders as `(col = 'x') IS NULL` and `a IN (1, 2) IS NULL` renders as
+  // `(a IN (1, 2)) IS NULL`. This keeps the output valid and preserves the intended precedence
+  // across dialects, some of which (e.g. Snowflake) bind IS NULL tighter than comparison operators.
   protected String visitIsNullOperand(Expression operand) {
-    if (operand instanceof GeneralScalarExpression e && isBinaryComparisonOperator(e.name())) {
+    if (operand instanceof GeneralScalarExpression e && isNullOperandNeedsParens(e.name())) {
       return "(" + build(operand) + ")";
     }
     return build(operand);
@@ -271,7 +288,10 @@ public class V2ExpressionSQLBuilder {
   }
 
   protected String inputToSQL(Expression input) {
-    if (input.children().length > 1) {
+    // NOT is unary, so the arity check alone misses it. Its lower precedence requires
+    // parentheses in comparisons and the IS NULL checks synthesized for null-safe equality.
+    if (input.children().length > 1 ||
+        (input instanceof GeneralScalarExpression e && e.name().equals("NOT"))) {
       return "(" + build(input) + ")";
     } else {
       return build(input);

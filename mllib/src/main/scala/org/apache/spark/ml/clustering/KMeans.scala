@@ -213,8 +213,21 @@ class KMeansModel private[ml] (
   @Since("2.0.0")
   override def summary: KMeansSummary = super.summary
 
-  private[spark] override def estimatedSize: Long =
-    SizeEstimator.estimate(parentModel.clusterCenters)
+  private[spark] override def estimatedSize: Long = {
+    var size = estimateMatadataSize
+    if (parentModel != null) {
+      // clusterCenters: Array[Vector]
+      // distanceMeasure: String
+      // trainingCost: Double
+      // numIter: Int
+      size += SizeEstimator.estimate((
+        parentModel.clusterCenters,
+        parentModel.distanceMeasure,
+        parentModel.trainingCost,
+        parentModel.numIter))
+    }
+    size
+  }
 
   private[spark] def createSummary(
     predictions: DataFrame, numIter: Int, trainingCost: Double
@@ -435,7 +448,7 @@ class KMeans @Since("1.5.0") (
   def setMaxBlockSizeInMB(value: Double): this.type = set(maxBlockSizeInMB, value)
 
   /** @group expertSetParam */
-  @Since("5.0.0")
+  @Since("4.3.0")
   def setIntermediateStorageLevel(value: String): this.type = set(intermediateStorageLevel, value)
 
   @Since("2.0.0")
@@ -460,7 +473,7 @@ class KMeans @Since("1.5.0") (
     model
   }
 
-  private def preferBlockSolver(dataset: Dataset[_]): Boolean = {
+  private[clustering] def preferBlockSolver(dataset: Dataset[_]): Boolean = {
     $(solver) match {
       case ROW => false
       case BLOCK => true
@@ -474,7 +487,7 @@ class KMeans @Since("1.5.0") (
               .select("summary.count", "summary.numNonZeros")
               .first()
             val numFeatures = numNonzeros.size
-            val nnz = numNonzeros.activeIterator.map(_._1).foldLeft(BigDecimal(0))(_ + _)
+            val nnz = numNonzeros.activeIterator.map(_._2).foldLeft(BigDecimal(0))(_ + _)
             nnz >= BigDecimal(count) * numFeatures * 0.5
 
           case fdt: ArrayType =>
@@ -571,7 +584,8 @@ class KMeans @Since("1.5.0") (
 
       val newCenters = blocks.mapPartitions { iter =>
         if (iter.nonEmpty) {
-          val agg = new KMeansAggregator(bcCenters.value, $(k), numFeatures, $(distanceMeasure))
+          val agg = new KMeansAggregator(
+            bcCenters.value, centers.length, numFeatures, $(distanceMeasure))
           iter.foreach(agg.add)
           if (iteration == 0) {
             countSumAccum.add(agg.count)

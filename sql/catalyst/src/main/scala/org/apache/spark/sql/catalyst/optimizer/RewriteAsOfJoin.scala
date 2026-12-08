@@ -22,6 +22,7 @@ import org.apache.spark.sql.catalyst.expressions.aggregate._
 import org.apache.spark.sql.catalyst.plans._
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules._
+import org.apache.spark.sql.types.AnyTimestampNanoType
 
 /**
  * Replaces logical [[AsOfJoin]] operator using a combination of Join and Aggregate operator.
@@ -49,16 +50,14 @@ import org.apache.spark.sql.catalyst.rules._
  */
 object RewriteAsOfJoin extends Rule[LogicalPlan] {
   def apply(plan: LogicalPlan): LogicalPlan = {
-    // When the sort-merge AS-OF join operator is enabled, skip this rewrite
-    // so that the AsOfJoin logical node reaches the planner intact and
-    // AsOfJoinSelection can produce a dedicated physical operator.
-    // This conf-based gating (rather than excludedRules) is used because
-    // the planner strategy and this optimizer rule must be kept in sync:
-    // if the rewrite runs, the planner never sees AsOfJoin.
-    if (conf.sortMergeAsOfJoinEnabled) return plan
-
     plan.transformUpWithNewOutput {
-      case j @ AsOfJoin(left, right, asOfCondition, condition, joinType, orderExpression, _) =>
+      case j: AsOfJoin if !j.requiresSortMergeAsOfJoin =>
+        val left = j.left
+        val right = j.right
+        val asOfCondition = j.asOfCondition
+        val condition = j.condition
+        val joinType = j.joinType
+        val orderExpression = j.orderExpression.get
         val conditionWithOuterReference =
           condition.map(And(_, asOfCondition)).getOrElse(asOfCondition).transformUp {
             case a: AttributeReference if left.outputSet.contains(a) =>
@@ -67,9 +66,15 @@ object RewriteAsOfJoin extends Rule[LogicalPlan] {
         val filtered = Filter(conditionWithOuterReference, right)
 
         val orderExpressionWithOuterReference = orderExpression.transformUp {
+            // A nanosecond timestamp subtraction compares only epochMicros; rank by the exact
+            // epoch-nanosecond difference instead.
+            case s: SubtractTimestamps
+                if s.children.forall(c => AnyTimestampNanoType.acceptsType(c.dataType)) =>
+              Subtract(UnixNanos(s.left), UnixNanos(s.right))
+        }.transformUp {
             case a: AttributeReference if left.outputSet.contains(a) =>
               OuterReference(a)
-          }
+        }
         val rightStruct = CreateStruct(right.output)
         val nearestRight = MinBy(rightStruct, orderExpressionWithOuterReference)
           .toAggregateExpression()

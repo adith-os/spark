@@ -17,6 +17,10 @@
 
 package org.apache.spark.sql.execution.datasources.parquet.types.ops
 
+import java.lang.{Long => JLong}
+import java.time.LocalTime
+import java.time.temporal.ChronoField.MICRO_OF_DAY
+
 import org.apache.parquet.column.{ColumnDescriptor, Dictionary}
 import org.apache.parquet.io.api.{Converter, RecordConsumer}
 import org.apache.parquet.schema.{LogicalTypeAnnotation, Type, Types}
@@ -121,9 +125,67 @@ case class TimeTypeParquetOps(t: TimeType) extends ParquetTypeOps {
       None
     }
   }
+
+  // TIME decoding converts micros->nanos (for TIME(MICROS)) and truncates to the requested
+  // precision per value in the updater; lazy dictionary decoding would attach the raw dictionary
+  // and skip that processing, so it must be disabled. This matches the fail-safe trait default,
+  // but is stated explicitly because TimeType opts into vectorized reads (isBatchReadSupported =
+  // true) and the per-value work is exactly why lazy decoding is unsafe here.
+  override def supportsLazyDictionaryDecoding(descriptor: ColumnDescriptor): Boolean = false
 }
 
 private[ops] object TimeTypeParquetOps {
+
+  /**
+   * Parquet filter-pushdown ops for TimeType, registered in [[ParquetTypeOps.filterOpsList]].
+   * Filter dispatch is keyed on the file's on-disk encoding (not the Spark precision), so these
+   * instances target only the MICROS encoding: TimeType is stored as INT64 TIME(MICROS) for
+   * precision 0..6 and TIME(NANOS) for precision 7..9, and only MICROS is pushed down here (filter
+   * values are java.time.LocalTime converted to micros-of-day Longs). A TIME(NANOS) column
+   * resolves to no framework ops and falls through to no pushdown.
+   *
+   * Both isAdjustedToUTC encodings are registered: `false` is what Spark writes, and `true`
+   * (SPARK-53368) is what writers such as Apache Arrow emit. Spark's TimeType is zone-less, so the
+   * raw micros-of-day is pushed identically for either flag; registering both here keeps
+   * ParquetFilters free of any TIME-specific case (it dispatches through the framework extractor).
+   */
+  private[ops] val filterOps: ParquetFilterOps = microsFilterOps(isAdjustedToUTC = false)
+
+  /** The isAdjustedToUTC=true counterpart of [[filterOps]] (SPARK-53368). See [[filterOps]]. */
+  private[ops] val filterOpsAdjustedToUtc: ParquetFilterOps =
+    microsFilterOps(isAdjustedToUTC = true)
+
+  private def microsFilterOps(isAdjustedToUTC: Boolean): ParquetFilterOps =
+    new LongParquetFilterOps {
+      override val logicalTypeAnnotation: LogicalTypeAnnotation =
+        LogicalTypeAnnotation.timeType(isAdjustedToUTC, TimeUnit.MICROS)
+
+      override def acceptsValue(value: Any): Boolean =
+        value.isInstanceOf[LocalTime] && isMicrosResolution(value.asInstanceOf[LocalTime])
+
+      // Below microsecond precision, the reader truncates the stored micros to the read precision
+      // (see TimeTypeParquetOps.newConverter and TimeVectorUpdater), while a pushed down predicate
+      // compares the stored micros. E.g. a stored 12:00:00.1005 is read as 12:00:00.100 for
+      // TIME(3), so a pushed down `t = 12:00:00.100` would skip it.
+      override def acceptsReadType(readType: DataType): Boolean = readType match {
+        case t: TimeType => t.precision >= TimeType.MICROS_PRECISION
+        case _ => true
+      }
+
+      override protected def toLong(value: Any): JLong =
+        value.asInstanceOf[LocalTime].getLong(MICRO_OF_DAY)
+    }
+
+  /**
+   * Whether a LocalTime filter literal is exactly representable in the on-disk MICROS unit, i.e.
+   * it has no sub-microsecond (nanosecond) component. TimeType is held internally as nanos-of-day,
+   * so a filter literal can be finer-grained than a TIME(MICROS) column; [[filterOps]] would
+   * truncate it to micros and push a bound that skips matching rows (e.g. `t < 12:00:00.000000001`
+   * truncates to `t < 12:00:00`, wrongly pruning a row at exactly 12:00:00; `!=` has the symmetric
+   * false-negative). Sub-microsecond literals are therefore not pushed down; the read falls back to
+   * a full scan, which is always correct.
+   */
+  private def isMicrosResolution(value: LocalTime): Boolean = value.getNano % 1000 == 0
 
   /**
    * Whether the Parquet field is an INT64 TIME(NANOS) column. The isAdjustedToUTC flag is

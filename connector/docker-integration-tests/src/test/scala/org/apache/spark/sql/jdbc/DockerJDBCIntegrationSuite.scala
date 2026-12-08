@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit
 
 import scala.concurrent.TimeoutException
 import scala.jdk.CollectionConverters._
+import scala.util.Using
 import scala.util.control.NonFatal
 
 import com.github.dockerjava.api.DockerClient
@@ -78,6 +79,21 @@ abstract class DatabaseOnDocker {
   def getJdbcProperties(): Properties = new Properties()
 
   /**
+   * Creates a user with no table privileges and returns a JDBC URL that logs in as it, using the
+   * admin connection `conn`. None (the default) makes the shared permission tests check nothing.
+   */
+  def createRestrictedUser(conn: Connection, ip: String, port: Int): Option[String] = None
+
+  /** Drops the user created by `createRestrictedUser`, if any. */
+  def dropRestrictedUser(conn: Connection): Unit = {}
+
+  /**
+   * A `sessionInitStatement` that makes an admin session act as the user from
+   * `createRestrictedUser`, or None (the default) if the database has none.
+   */
+  def restrictedUserSessionInitStatement: Option[String] = None
+
+  /**
    * Optional entry point when container starts
    *
    * Startup process is a parameter of entry point. This may or may not be considered during
@@ -119,6 +135,11 @@ abstract class DockerJDBCIntegrationSuite
     sys.props.getOrElse("spark.test.docker.removePulledImage", "true").toBoolean
   protected val imagePullTimeout: Long =
     timeStringAsSeconds(sys.props.getOrElse("spark.test.docker.imagePullTimeout", "5min"))
+  // Number of attempts to pull the Docker image before giving up. Image pulls occasionally fail
+  // with transient registry/proxy errors (e.g. HTTP 502 Bad Gateway) that abort the whole suite
+  // in beforeAll even though a retry would succeed, so retry a few times with backoff.
+  protected val imagePullAttempts: Int =
+    sys.props.getOrElse("spark.test.docker.imagePullAttempts", "3").toInt
   protected val startContainerTimeout: Long =
     timeStringAsSeconds(sys.props.getOrElse("spark.test.docker.startContainerTimeout", "5min"))
   // `lazy` so that `db` (abstract, defined by concrete suites) is initialized before it is read.
@@ -159,27 +180,48 @@ abstract class DockerJDBCIntegrationSuite
       } catch {
         case e: NotFoundException =>
           log.warn(s"Docker image ${db.imageName} not found; pulling image from registry")
-          val callback = new PullImageResultCallback {
-            override def onNext(item: PullResponseItem): Unit = {
-              super.onNext(item)
-              val status = item.getStatus
-              if (status != null && status != "Downloading" && status != "Extracting") {
-                logInfo(s"$status ${item.getId}")
+          // Retry the pull a few times: it can fail with transient registry/proxy errors
+          // (e.g. HTTP 502 Bad Gateway) or a timeout that would otherwise abort the suite.
+          var attempt = 0
+          var lastError: Throwable = null
+          while (!pulled && attempt < imagePullAttempts) {
+            attempt += 1
+            val callback = new PullImageResultCallback {
+              override def onNext(item: PullResponseItem): Unit = {
+                super.onNext(item)
+                val status = item.getStatus
+                if (status != null && status != "Downloading" && status != "Extracting") {
+                  logInfo(s"$status ${item.getId}")
+                }
               }
             }
+            try {
+              val (success, time) = Utils.timeTakenMs(
+                docker.pullImageCmd(db.imageName)
+                  .exec(callback)
+                  .awaitCompletion(imagePullTimeout, TimeUnit.SECONDS))
+
+              if (success) {
+                pulled = true
+                logInfo(s"Successfully pulled image ${db.imageName} in $time ms")
+              } else {
+                lastError = new TimeoutException(
+                  s"Timeout('$imagePullTimeout secs') waiting for image ${db.imageName} " +
+                    "to be pulled")
+              }
+            } catch {
+              case NonFatal(e) =>
+                lastError = e
+            }
+            if (!pulled && attempt < imagePullAttempts) {
+              log.warn(s"Failed to pull image ${db.imageName} " +
+                s"(attempt $attempt/$imagePullAttempts); retrying", lastError)
+              // Linear backoff between attempts to let a transient registry issue recover.
+              Thread.sleep(TimeUnit.SECONDS.toMillis(5L * attempt))
+            }
           }
-
-          val (success, time) = Utils.timeTakenMs(
-            docker.pullImageCmd(db.imageName)
-              .exec(callback)
-              .awaitCompletion(imagePullTimeout, TimeUnit.SECONDS))
-
-          if (success) {
-            pulled = success
-            logInfo(s"Successfully pulled image ${db.imageName} in $time ms")
-          } else {
-            throw new TimeoutException(
-              s"Timeout('$imagePullTimeout secs') waiting for image ${db.imageName} to be pulled")
+          if (!pulled) {
+            throw lastError
           }
       }
 
@@ -265,6 +307,18 @@ abstract class DockerJDBCIntegrationSuite
    */
   def getConnection(): Connection = {
     DriverManager.getConnection(jdbcUrl, db.getJdbcProperties())
+  }
+
+  /** Runs `f` with a JDBC URL for a user without table privileges, if `db` supports one. */
+  protected def withRestrictedUser(f: String => Unit): Unit = {
+    val restrictedUrl = Using.resource(getConnection()) { conn =>
+      db.createRestrictedUser(conn, dockerIp, externalPort)
+    }
+    restrictedUrl.foreach { url =>
+      Utils.tryWithSafeFinally(f(url)) {
+        Using.resource(getConnection())(db.dropRestrictedUser)
+      }
+    }
   }
 
   /**

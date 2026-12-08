@@ -32,10 +32,11 @@ import org.apache.spark.sql.catalyst.util.DateTimeConstants._
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
 import org.apache.spark.sql.catalyst.util.DateTimeUtils._
 import org.apache.spark.sql.catalyst.util.RebaseDateTime.rebaseJulianToGregorianMicros
+import org.apache.spark.sql.catalyst.util.TimestampNanosTestUtils.nanosVal
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLConf
 import org.apache.spark.sql.internal.SqlApiConf
-import org.apache.spark.sql.types.{Decimal, TimeType}
-import org.apache.spark.sql.types.DayTimeIntervalType.{HOUR, SECOND}
+import org.apache.spark.sql.types.{DayTimeIntervalType, Decimal, TimestampLTZNanosType, TimestampNTZNanosType, TimeType, YearMonthIntervalType}
+import org.apache.spark.sql.types.DayTimeIntervalType.{DAY, HOUR, SECOND}
 import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 
 class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
@@ -1090,6 +1091,35 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     }
   }
 
+  test("SPARK-61538: special nanosecond timestamp values") {
+    val tolerance = TimeUnit.SECONDS.toMicros(30)
+
+    testSpecialDatetimeValues { zoneId =>
+      Seq(7, 8, 9).foreach { p =>
+        // Midnight-based values equal the micro result with no sub-micro digits.
+        Seq("Epoch", " Yesterday", "Today ", " tomorrow CET ").foreach { s =>
+          assert(convertSpecialTimestampLTZNanos(s, zoneId, p) ===
+            convertSpecialTimestamp(s, zoneId).map(TimestampNanosVal.fromParts(_, 0)))
+          assert(convertSpecialTimestampNTZNanos(s, zoneId, p) ===
+            convertSpecialTimestampNTZ(s, zoneId).map(TimestampNanosVal.fromParts(_, 0)))
+        }
+        val step = math.pow(10, 9 - p).toInt
+        Seq(
+          convertSpecialTimestampLTZNanos("NOW", zoneId, p) -> instantToMicros(Instant.now()),
+          convertSpecialTimestampNTZNanos("NOW", zoneId, p) ->
+            DateTimeUtils.localDateTimeToMicros(LocalDateTime.now(zoneId))).foreach {
+          case (v, now) =>
+            v.get.epochMicros should be(now +- tolerance)
+            assert(v.get.nanosWithinMicro % step === 0)
+        }
+        Seq("now UTC", "2020-01-01", "epochs").foreach { s =>
+          assert(convertSpecialTimestampLTZNanos(s, zoneId, p) === None)
+          assert(convertSpecialTimestampNTZNanos(s, zoneId, p) === None)
+        }
+      }
+    }
+  }
+
   test("SPARK-28141: special date values") {
     testSpecialDatetimeValues { zoneId =>
       assert(convertSpecialDate("epoch", zoneId).get === 0)
@@ -1099,6 +1129,22 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       assert(convertSpecialDate("now UTC", zoneId) === None) // "now" does not accept time zones
       assert(convertSpecialDate("today", zoneId).get === today)
       assert(convertSpecialDate("tomorrow CET ", zoneId).get === today + 1)
+    }
+  }
+
+  test("SPARK-60032: 'epoch' and time-only strings") {
+    Seq("epoch", " Epoch ", "EPOCH UTC").foreach { s =>
+      assert(isEpochSpecialValue(s), s)
+    }
+    Seq("now", "today", "2020-01-01", "12:00:00", "", "abc").foreach { s =>
+      assert(!isEpochSpecialValue(s), s)
+    }
+    Seq("12:00:00", " 23:59:59.999999 ", "T12:00", "12:00:00 UTC").foreach { s =>
+      assert(isTimeOnlyTimestamp(UTF8String.fromString(s)), s)
+    }
+    Seq("2020-01-01 12:00:00", "2020-01-01", "now", "", "abc", "24:00:00", "23:59:60",
+      "12:60").foreach { s =>
+      assert(!isTimeOnlyTimestamp(UTF8String.fromString(s)), s)
     }
   }
 
@@ -1117,6 +1163,80 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       },
       condition = "ILLEGAL_DAY_OF_WEEK",
       parameters = Map("string" -> "\"quote"))
+  }
+
+  test("SPARK-60929: getNextDateForDayOfWeek near the DATE range bounds") {
+    val min = Int.MinValue // -5877641-06-23, a Tuesday
+    val max = Int.MaxValue // +5881580-07-11, a Friday
+    def nextDay(startDay: Int, dayOfWeek: String): Int =
+      getNextDateForDayOfWeek(startDay, getDayOfWeekFromString(UTF8String.fromString(dayOfWeek)))
+    // The right weekday: `dayOfWeek - 1 - startDay` used to wrap.
+    assert(nextDay(min, "MO") === min + 6)
+    assert(nextDay(min, "FR") === min + 3)
+    assert(nextDay(min, "TU") === min + 7)
+    (min to min + 10).foreach { startDay =>
+      (0 to 6).foreach { dayOfWeek =>
+        val result = getNextDateForDayOfWeek(startDay, dayOfWeek)
+        assert(result > startDay && result <= startDay + 7)
+        assert(Math.floorMod(result, 7) === dayOfWeek)
+      }
+    }
+    // The largest results that fit.
+    assert(nextDay(max - 7, "FR") === max)
+    assert(nextDay(max - 6, "FR") === max)
+    assert(nextDay(max - 1, "FR") === max)
+    // Later than the maximum DATE.
+    Seq(
+      (max - 6, "SA", "SATURDAY", "+5881580-07-05"),
+      (max, "MO", "MONDAY", "+5881580-07-11"),
+      (max, "FR", "FRIDAY", "+5881580-07-11")).foreach { case (startDay, dow, name, date) =>
+      checkError(
+        exception = intercept[SparkArithmeticException](nextDay(startDay, dow)),
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> s"find the next $name after DATE '$date'"))
+    }
+  }
+
+  test("SPARK-60929: getLastDayOfMonth near the DATE range bounds") {
+    // -5877641-06-23 -> -5877641-06-30
+    assert(getLastDayOfMonth(Int.MinValue) === Int.MinValue + 7)
+    // +5881580-06-30 is the largest result that fits.
+    assert(getLastDayOfMonth(Int.MaxValue - 11) === Int.MaxValue - 11)
+    // +5881580-07-01 .. +5881580-07-11: +5881580-07-31 is later than the maximum DATE.
+    (Int.MaxValue - 10 to Int.MaxValue).foreach { days =>
+      val date = f"+5881580-07-${days - (Int.MaxValue - 11)}%02d"
+      checkError(
+        exception = intercept[SparkArithmeticException](getLastDayOfMonth(days)),
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> s"find the last day of the month of DATE '$date'"))
+    }
+  }
+
+  test("SPARK-60929: truncDate near the minimum DATE") {
+    val min = Int.MinValue // -5877641-06-23, a Tuesday
+    def assertOverflow(days: Int, level: Int, unit: String): Unit = {
+      checkError(
+        exception = intercept[SparkArithmeticException](truncDate(days, level)),
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> s"truncate DATE '${daysToLocalDate(days)}' to $unit"))
+    }
+    // WEEK: min + 6 (-5877641-06-29) is the first Monday of the DATE range.
+    (min to min + 5).foreach(assertOverflow(_, TRUNC_TO_WEEK, "WEEK"))
+    (min + 6 to min + 12).foreach(d => assert(truncDate(d, TRUNC_TO_WEEK) === min + 6))
+    // MONTH and QUARTER: min + 8 is -5877641-07-01.
+    (min to min + 7).foreach { d =>
+      assertOverflow(d, TRUNC_TO_MONTH, "MONTH")
+      assertOverflow(d, TRUNC_TO_QUARTER, "QUARTER")
+    }
+    (min + 8 to min + 38).foreach(d => assert(truncDate(d, TRUNC_TO_MONTH) === min + 8))
+    (min + 8 to min + 99).foreach(d => assert(truncDate(d, TRUNC_TO_QUARTER) === min + 8))
+    // YEAR: every date of year -5877641.
+    val nextYear = LocalDate.of(-5877640, 1, 1)
+    val nextYearDays = localDateToDays(nextYear)
+    (min until nextYearDays).foreach(assertOverflow(_, TRUNC_TO_YEAR, "YEAR"))
+    (nextYearDays until nextYearDays + nextYear.lengthOfYear).foreach { d =>
+      assert(truncDate(d, TRUNC_TO_YEAR) === nextYearDays)
+    }
   }
 
   test("SPARK-34761: timestamp add day-time interval") {
@@ -1157,12 +1277,15 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
   test("SPARK-57501: timestamp nanos add day-time interval preserves nanosWithinMicro") {
     def nanos(epochMicros: Long, nanosWithinMicro: Int): TimestampNanosVal =
       TimestampNanosVal.fromParts(epochMicros, nanosWithinMicro.toShort)
+    // The operand types only render the overflow error.
+    val ltz = TimestampLTZNanosType(9)
+    val dayTimeType = DayTimeIntervalType()
 
     // The epoch-micros part follows the micro `timestampAddDayTime` (including the transition from
     // Pacific Standard to Pacific Daylight Time) while the sub-microsecond remainder is carried
     // through unchanged.
     assert(timestampNanosAddDayTime(
-      nanos(date(2019, 3, 9, 12, 0, 0, 123000, LA), 789), MICROS_PER_DAY, LA) ===
+      nanos(date(2019, 3, 9, 12, 0, 0, 123000, LA), 789), MICROS_PER_DAY, LA, ltz, dayTimeType) ===
       nanos(date(2019, 3, 10, 12, 0, 0, 123000, LA), 789))
 
     outstandingZoneIds.foreach { zid =>
@@ -1170,20 +1293,23 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       Seq(0, 1, 999).foreach { rem =>
         // Zero interval is a no-op on both the epoch-micros and the remainder.
         assert(timestampNanosAddDayTime(
-          nanos(date(2021, 3, 18, 19, 44, 1, 100000, zid), rem), 0, zid) ===
+          nanos(date(2021, 3, 18, 19, 44, 1, 100000, zid), rem), 0, zid, ltz, dayTimeType) ===
           nanos(date(2021, 3, 18, 19, 44, 1, 100000, zid), rem))
         // Subtracting whole days shifts only the epoch-micros part.
         assert(timestampNanosAddDayTime(
-          nanos(date(2021, 1, 19, 0, 0, 0, 0, zid), rem), -18 * MICROS_PER_DAY, zid) ===
+          nanos(date(2021, 1, 19, 0, 0, 0, 0, zid), rem), -18 * MICROS_PER_DAY, zid,
+          ltz, dayTimeType) ===
           nanos(date(2021, 1, 1, 0, 0, 0, 0, zid), rem))
         // A +1 microsecond carry from the day-time interval only moves epochMicros
         // (123456 -> 123457), never the remainder.
         assert(timestampNanosAddDayTime(
-          nanos(date(2019, 5, 9, 12, 0, 0, 123456, zid), rem), 2 * MICROS_PER_DAY + 1, zid) ===
+          nanos(date(2019, 5, 9, 12, 0, 0, 123456, zid), rem), 2 * MICROS_PER_DAY + 1, zid,
+          ltz, dayTimeType) ===
           nanos(date(2019, 5, 11, 12, 0, 0, 123457, zid), rem))
         // Pre-epoch (negative epochMicros) value.
         assert(timestampNanosAddDayTime(
-          nanos(date(1960, 1, 2, 3, 4, 5, 123456, zid), rem), MICROS_PER_DAY, zid) ===
+          nanos(date(1960, 1, 2, 3, 4, 5, 123456, zid), rem), MICROS_PER_DAY, zid,
+          ltz, dayTimeType) ===
           nanos(date(1960, 1, 3, 3, 4, 5, 123456, zid), rem))
       }
     }
@@ -1193,9 +1319,105 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     outstandingZoneIds.foreach { zid =>
       val start = nanos(date(2020, 1, 2, 3, 4, 5, 123456, zid), 789)
       val dayTime = 3 * MICROS_PER_HOUR + 7
-      val result = timestampNanosAddDayTime(start, dayTime, zid)
+      val result = timestampNanosAddDayTime(start, dayTime, zid, ltz, dayTimeType)
       assert(result.epochMicros === timestampAddDayTime(start.epochMicros, dayTime, zid))
       assert(result.nanosWithinMicro === start.nanosWithinMicro)
+    }
+  }
+
+  test("SPARK-57825: timestamp nanos add year-month interval preserves nanosWithinMicro") {
+    def nanos(epochMicros: Long, nanosWithinMicro: Int): TimestampNanosVal =
+      TimestampNanosVal.fromParts(epochMicros, nanosWithinMicro.toShort)
+    // The operand types only render the overflow error.
+    val ltz = TimestampLTZNanosType(9)
+    val yearMonthType = YearMonthIntervalType()
+
+    // The epoch-micros part follows the micro `timestampAddMonths` (including the Jan-31 -> Feb-29
+    // day clamp in a leap year) while the sub-microsecond remainder is carried through unchanged.
+    assert(timestampNanosAddMonths(
+      nanos(date(2020, 1, 31, 12, 0, 0, 123000, LA), 789), 1, LA, ltz, yearMonthType) ===
+      nanos(date(2020, 2, 29, 12, 0, 0, 123000, LA), 789))
+
+    outstandingZoneIds.foreach { zid =>
+      // The sub-microsecond remainder is preserved for the boundary values 0, 1 and 999.
+      Seq(0, 1, 999).foreach { rem =>
+        // Zero interval is a no-op on both the epoch-micros and the remainder.
+        assert(timestampNanosAddMonths(
+          nanos(date(2021, 3, 18, 19, 44, 1, 123456, zid), rem), 0, zid, ltz, yearMonthType) ===
+          nanos(date(2021, 3, 18, 19, 44, 1, 123456, zid), rem))
+        // Adding whole years/months shifts only the month field, never the fraction.
+        assert(timestampNanosAddMonths(
+          nanos(date(2020, 1, 2, 3, 4, 5, 123456, zid), rem), 14, zid, ltz, yearMonthType) ===
+          nanos(date(2021, 3, 2, 3, 4, 5, 123456, zid), rem))
+        // Subtracting months is symmetric.
+        assert(timestampNanosAddMonths(
+          nanos(date(2020, 1, 2, 3, 4, 5, 123456, zid), rem), -1, zid, ltz, yearMonthType) ===
+          nanos(date(2019, 12, 2, 3, 4, 5, 123456, zid), rem))
+        // Pre-epoch (negative epochMicros) value.
+        assert(timestampNanosAddMonths(
+          nanos(date(1960, 1, 2, 3, 4, 5, 123456, zid), rem), 1, zid, ltz, yearMonthType) ===
+          nanos(date(1960, 2, 2, 3, 4, 5, 123456, zid), rem))
+      }
+    }
+
+    // Consistency with the micro helper: epochMicros matches `timestampAddMonths` exactly and the
+    // remainder is independent of the interval amount.
+    outstandingZoneIds.foreach { zid =>
+      val start = nanos(date(2020, 1, 2, 3, 4, 5, 123456, zid), 789)
+      val months = 15
+      val result = timestampNanosAddMonths(start, months, zid, ltz, yearMonthType)
+      assert(result.epochMicros === timestampAddMonths(start.epochMicros, months, zid))
+      assert(result.nanosWithinMicro === start.nanosWithinMicro)
+    }
+  }
+
+  test("SPARK-57838: timestamp nanos add interval at the range boundaries") {
+    val ntz = TimestampNTZNanosType(9)
+    val dayTimeType = DayTimeIntervalType()
+    val yearMonthType = YearMonthIntervalType()
+    val max = nanosVal(Long.MaxValue, 999)
+    val min = nanosVal(Long.MinValue, 0)
+
+    // Crossing 9999-12-31 or 0001-01-01 is not an error, as for the microsecond types.
+    val maxCalendar = nanosVal(date(9999, 12, 31, 23, 59, 59, 999999, UTC), 999)
+    assert(timestampNanosAddDayTime(maxCalendar, MICROS_PER_DAY, UTC, ntz, dayTimeType) ===
+      nanosVal(date(10000, 1, 1, 23, 59, 59, 999999, UTC), 999))
+    assert(timestampNanosAddMonths(maxCalendar, 1, UTC, ntz, yearMonthType) ===
+      nanosVal(date(10000, 1, 31, 23, 59, 59, 999999, UTC), 999))
+    assert(timestampNanosAddDayTime(
+      nanosVal(date(1, 1, 1, 0, 0, 0, 0, UTC), 1), -1, UTC, ntz, dayTimeType) ===
+      nanosVal(date(0, 12, 31, 23, 59, 59, 999999, UTC), 1))
+    // The epoch-microsecond limits themselves are reachable.
+    assert(timestampNanosAddDayTime(
+      nanosVal(Long.MaxValue - MICROS_PER_DAY, 999), MICROS_PER_DAY, UTC, ntz, dayTimeType) === max)
+    assert(timestampNanosAddDayTime(
+      nanosVal(Long.MinValue + 1, 0), -1, UTC, ntz, dayTimeType) === min)
+
+    // Past them the addition raises DATETIME_OVERFLOW instead of a raw ArithmeticException, with
+    // the operands rendered as SQL literals of their own types.
+    withSQLConf(SqlApiConf.SESSION_LOCAL_TIMEZONE_KEY -> LA.getId) {
+      Seq(
+        (() => timestampNanosAddDayTime(max, 1, UTC, ntz, dayTimeType),
+          "add INTERVAL '0 00:00:00.000001' DAY TO SECOND to " +
+            "TIMESTAMP_NTZ '+294247-01-10 04:00:54.775807999'"),
+        (() => timestampNanosAddDayTime(
+          min, -MICROS_PER_DAY, UTC, TimestampNTZNanosType(7), DayTimeIntervalType(DAY)),
+          "add INTERVAL '-1' DAY to TIMESTAMP_NTZ '-290308-12-21 19:59:05.2241920'"),
+        (() => timestampNanosAddMonths(
+          max, 1, UTC, ntz, YearMonthIntervalType(YearMonthIntervalType.MONTH)),
+          "add INTERVAL '1' MONTH to TIMESTAMP_NTZ '+294247-01-10 04:00:54.775807999'"),
+        (() => timestampNanosAddMonths(min, -12, UTC, ntz, yearMonthType),
+          "add INTERVAL '-1-0' YEAR TO MONTH to TIMESTAMP_NTZ '-290308-12-21 19:59:05.224192000'"),
+        // TIMESTAMP_LTZ renders in the session time zone.
+        (() => timestampNanosAddDayTime(
+          max, MICROS_PER_DAY, LA, TimestampLTZNanosType(9), DayTimeIntervalType(HOUR)),
+          "add INTERVAL '24' HOUR to TIMESTAMP_LTZ '+294247-01-09 20:00:54.775807999'")).foreach {
+        case (f, operation) =>
+          checkError(
+            exception = intercept[SparkArithmeticException](f()),
+            condition = "DATETIME_OVERFLOW",
+            parameters = Map("operation" -> operation))
+      }
     }
   }
 
@@ -1221,14 +1443,28 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
       assert(Math.floorMod(packed, NANOS_PER_MICROS) === v.nanosWithinMicro.toLong)
     }
 
-    // The maximum representable instant packs exactly to Long.MaxValue.
+    // The maximum and minimum representable instants pack exactly to Long.MaxValue and
+    // Long.MinValue (2262-04-11T23:47:16.854775807Z and 1677-09-21T00:12:43.145224192Z).
     assert(timestampNanosToEpochNanos(
       nanos(Long.MaxValue / NANOS_PER_MICROS, (Long.MaxValue % NANOS_PER_MICROS).toInt)) ===
       Long.MaxValue)
+    assert(timestampNanosToEpochNanos(nanos(Long.MinValue / NANOS_PER_MICROS - 1, 192)) ===
+      Long.MinValue)
+    assert(timestampNanosToEpochNanos(nanos(Long.MinValue / NANOS_PER_MICROS - 1, 999)) ===
+      Long.MinValue + 807)
 
-    // Out-of-range values raise ArithmeticException (callers translate it into DATETIME_OVERFLOW).
-    intercept[ArithmeticException] {
-      timestampNanosToEpochNanos(nanos(Long.MaxValue / NANOS_PER_MICROS + 1, 0))
+    // Out-of-range values, including one nanosecond beyond either limit, raise
+    // ArithmeticException (callers translate it into DATETIME_OVERFLOW).
+    Seq(
+      nanos(Long.MaxValue / NANOS_PER_MICROS, 808),
+      nanos(Long.MaxValue / NANOS_PER_MICROS + 1, 0),
+      nanos(Long.MinValue / NANOS_PER_MICROS - 1, 191),
+      nanos(Long.MinValue / NANOS_PER_MICROS - 2, 999),
+      nanos(Long.MaxValue, 999),
+      nanos(Long.MinValue, 0)).foreach { v =>
+      intercept[ArithmeticException] {
+        timestampNanosToEpochNanos(v)
+      }
     }
   }
 
@@ -1260,12 +1496,10 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     assert(epochNanosToTimestampNanos(Long.MaxValue, 9) === nanos(9223372036854775L, 807))
     assert(epochNanosToTimestampNanos(Long.MinValue, 9) === nanos(-9223372036854776L, 192))
 
-    // Round-trips with timestampNanosToEpochNanos at full precision. Long.MinValue is excluded: its
-    // decode (-9223372036854776, 192) re-encodes through an intermediate epochMicros * 1000 that
-    // overflows Long, an existing limitation of the multiplyExact-based pack path.
+    // Round-trips with timestampNanosToEpochNanos at full precision, including both int64 extremes.
     Seq(
       0L, 999L, 1234567L * NANOS_PER_MICROS + 7L, -1234567L * NANOS_PER_MICROS + 13L,
-      Long.MaxValue).foreach { epochNanos =>
+      Long.MaxValue, Long.MinValue, Long.MinValue + 807).foreach { epochNanos =>
       assert(timestampNanosToEpochNanos(epochNanosToTimestampNanos(epochNanos, 9)) === epochNanos)
     }
 
@@ -1672,6 +1906,14 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
         parameters = Map("rangeMessage" ->
           s"Invalid value for SecondOfMinute (valid values 0 - 59): ${invalidSecond.toLong}"))
     }
+    // A value between -1 and 0 is shown in full, not truncated to the valid 0.
+    checkError(
+      exception = intercept[SparkDateTimeException] {
+        makeTime(hour, min, Decimal(-0.5, 16, 6))
+      },
+      condition = "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION",
+      parameters = Map("rangeMessage" ->
+        "Invalid value for SecondOfMinute (valid values 0 - 59): -0.5"))
   }
 
   test("SPARK-51415: makeTimestamp with days, nanos, and zoneId") {
@@ -2051,6 +2293,54 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     }
   }
 
+  test("timeBucketFromIndexDTInterval / timeBucketFromTimestampDTInterval") {
+    val utc = ZoneOffset.UTC
+    val la = DateTimeUtils.getZoneId("America/Los_Angeles")
+
+    // The containing bucket agrees with timeBucketDTInterval and encloses ts:
+    // boundary(k) == start <= ts < boundary(k + 1).
+    def checkContaining(bucket: Long, ts: Long, origin: Long, zone: ZoneId): Unit = {
+      val (k, start) = timeBucketFromTimestampDTInterval(bucket, ts, origin, zone)
+      assert(start === timeBucketFromIndexDTInterval(bucket, k, origin, zone))
+      assert(start === timeBucketDTInterval(bucket, ts, origin, zone))
+      assert(start <= ts)
+      assert(ts < timeBucketFromIndexDTInterval(bucket, k + 1, origin, zone))
+    }
+    // Sub-day, sub-day with custom origin, and multi-day (36h) across both LA DST transitions.
+    checkContaining(15 * MICROS_PER_MINUTE, date(2024, 1, 1, 11, 27, 0), 0L, la)
+    checkContaining(MICROS_PER_HOUR, date(2024, 1, 1, 11, 27, 0), date(1970, 1, 1, 0, 5, 0), utc)
+    val laOrigin = date(2024, 3, 9, 8, 0, 0)  // 08:00 UTC = 2024-03-09 00:00 PST
+    checkContaining(36 * MICROS_PER_HOUR, date(2024, 3, 12, 9, 0, 0), laOrigin, la)
+    checkContaining(MICROS_PER_DAY, date(2024, 11, 4, 2, 0, 0), date(2024, 11, 1, 7, 0, 0), la)
+
+    // Pacific/Apia's 2011 date-line shift throws the 1-day estimate off by one bucket (epoch
+    // origin) or two (1900 origin), so the search must step more than once.
+    val apiaZone = DateTimeUtils.getZoneId("Pacific/Apia")
+    checkContaining(MICROS_PER_DAY, date(2012, 1, 2, 0, 0, 0, 0, apiaZone),
+      date(1970, 1, 1), apiaZone)
+    checkContaining(MICROS_PER_DAY, date(2012, 1, 2, 0, 0, 0, 0, apiaZone),
+      date(1900, 1, 1, 0, 0, 0, 0, apiaZone), apiaZone)
+
+    // Boundaries land on the grid across the spring-forward, not 1h off as a walk would drift.
+    val (idx, _) = timeBucketFromTimestampDTInterval(36 * MICROS_PER_HOUR,
+      date(2024, 3, 12, 9, 0, 0), laOrigin, la)
+    assert(timeBucketFromIndexDTInterval(36 * MICROS_PER_HOUR, idx, laOrigin, la)
+      === date(2024, 3, 12, 7, 0, 0))       // 2024-03-12 00:00 PDT, the grid (not walked) value
+    assert(timeBucketFromIndexDTInterval(36 * MICROS_PER_HOUR, idx + 1, laOrigin, la)
+      === date(2024, 3, 13, 19, 0, 0))      // 2024-03-13 12:00 PDT
+
+    // Whole-day zone skip: Apia skipped 2011-12-30, so two consecutive 1-day grid boundaries
+    // collapse to the same instant (civil "2011-12-30 00:00" and "2011-12-31 00:00" are identical).
+    val apia = DateTimeUtils.getZoneId("Pacific/Apia")
+    val apiaOrigin = date(2011, 12, 25, 10, 0, 0)  // 2011-12-25 00:00 Apia (UTC-11 -> 10:00 UTC)
+    // This ts lands in the bucket whose start collapsed onto the previous one's, so
+    // boundary(k - 1) == boundary(k).
+    val (collapsed, _) = timeBucketFromTimestampDTInterval(MICROS_PER_DAY,
+      date(2011, 12, 30, 12, 0, 0), apiaOrigin, apia)
+    assert(timeBucketFromIndexDTInterval(MICROS_PER_DAY, collapsed - 1, apiaOrigin, apia)
+      === timeBucketFromIndexDTInterval(MICROS_PER_DAY, collapsed, apiaOrigin, apia))
+  }
+
   test("timeBucketYMInterval") {
     val utc = ZoneOffset.UTC
     // 1-month bucket default origin
@@ -2143,6 +2433,77 @@ class DateTimeUtilsSuite extends SparkFunSuite with Matchers with SQLHelper {
     intercept[ArithmeticException] {
       timeBucketYMInterval(1, Long.MinValue, 0L, utc)
     }
+  }
+
+  test("timeBucketDTIntervalNanos") {
+    val utc = ZoneOffset.UTC
+    // Micro-parity: zero remainder on both ts and origin matches the microsecond function.
+    assert(
+      timeBucketDTIntervalNanos(
+        15 * MICROS_PER_MINUTE,
+        nanosVal(date(2024, 1, 1, 11, 27, 0), 0),
+        nanosVal(0L, 0),
+        utc)
+        === nanosVal(
+          timeBucketDTInterval(15 * MICROS_PER_MINUTE, date(2024, 1, 1, 11, 27, 0), 0L, utc), 0))
+    // Boundary case: ts lands on the same microsecond as a bucket grid point, but with a
+    // smaller sub-micro remainder than the origin's -- ts's true instant is just before the
+    // grid point, so it belongs to the previous bucket.
+    assert(
+      timeBucketDTIntervalNanos(
+        MICROS_PER_SECOND,
+        nanosVal(3000000L, 200),
+        nanosVal(0L, 500),
+        utc)
+        === nanosVal(2000000L, 500))
+    // Same microsecond, but ts's remainder is >= origin's -- ts's true instant is at or after
+    // the grid point, so it starts the bucket there.
+    assert(
+      timeBucketDTIntervalNanos(
+        MICROS_PER_SECOND,
+        nanosVal(3000000L, 700),
+        nanosVal(0L, 500),
+        utc)
+        === nanosVal(3000000L, 500))
+    // Non-boundary case: ts's microsecond doesn't match any grid point's microsecond, so the
+    // sub-micro remainder never comes into play; result carries origin's remainder.
+    assert(
+      timeBucketDTIntervalNanos(
+        MICROS_PER_SECOND,
+        nanosVal(3500000L, 999),
+        nanosVal(0L, 500),
+        utc)
+        === nanosVal(3000000L, 500))
+    // Calendar-aware (multi-day) path also preserves origin's sub-micro remainder.
+    assert(
+      timeBucketDTIntervalNanos(
+        MICROS_PER_DAY,
+        nanosVal(date(2024, 1, 4, 0, 0, 0, 500), 999),
+        nanosVal(500, 250),
+        utc)
+        === nanosVal(date(2024, 1, 4, 0, 0, 0, 500), 250))
+  }
+
+  test("timeBucketYMIntervalNanos") {
+    val utc = ZoneOffset.UTC
+    // Micro-parity: zero remainder on both ts and origin matches the microsecond function.
+    assert(
+      timeBucketYMIntervalNanos(
+        1,
+        nanosVal(date(2024, 3, 15, 11, 27, 0), 0),
+        nanosVal(0L, 0),
+        utc)
+        === nanosVal(timeBucketYMInterval(1, date(2024, 3, 15, 11, 27, 0), 0L, utc), 0))
+    // Boundary case: ts lands exactly on the microsecond of a monthly grid point, but with a
+    // smaller sub-micro remainder than the origin's -- steps back to the previous bucket.
+    val marchFirst = date(2024, 3, 1, 0, 0, 0)
+    assert(
+      timeBucketYMIntervalNanos(1, nanosVal(marchFirst, 100), nanosVal(0L, 500), utc)
+        === nanosVal(date(2024, 2, 1, 0, 0, 0), 500))
+    // Same microsecond, but ts's remainder is >= origin's -- stays in the bucket starting there.
+    assert(
+      timeBucketYMIntervalNanos(1, nanosVal(marchFirst, 700), nanosVal(0L, 500), utc)
+        === nanosVal(marchFirst, 500))
   }
 
   test("SPARK-57033: java.time.LocalDateTime <-> TimestampNanosVal roundtrip") {

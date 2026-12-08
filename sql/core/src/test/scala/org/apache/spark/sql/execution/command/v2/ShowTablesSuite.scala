@@ -17,15 +17,24 @@
 
 package org.apache.spark.sql.execution.command.v2
 
+import org.json4s._
+import org.json4s.jackson.JsonMethods._
+
 import org.apache.spark.sql.Row
+import org.apache.spark.sql.connector.catalog.{InMemoryRelationCatalog, TableSummary}
 import org.apache.spark.sql.execution.command
+import org.apache.spark.tags.DataSourceV2Test
 import org.apache.spark.util.Utils
 
 /**
  * The class contains tests for the `SHOW TABLES` command to check V2 table catalogs.
  */
+@DataSourceV2Test
 class ShowTablesSuite extends command.ShowTablesSuiteBase with CommandSuiteBase {
   override def defaultNamespace: Seq[String] = Nil
+  // Extended JSON now uses TableSummary.tableType(), and TableCatalog.listTableSummaries
+  // defaults a missing V2 table type property to TableSummary.FOREIGN_TABLE_TYPE.
+  override def expectedTableTypeInJson: String = TableSummary.FOREIGN_TABLE_TYPE
   override def expectsSessionTempViews: Boolean = false
 
   // The test fails for V1 catalog with the error:
@@ -62,6 +71,34 @@ class ShowTablesSuite extends command.ShowTablesSuiteBase with CommandSuiteBase 
     }
   }
 
+  gridTest("show table extended preserves reserved metadata with display properties")(
+      Seq((false, false), (true, true))) {
+    case (external, withLocation) =>
+      withNamespaceAndTable("ns", "tbl") { _ =>
+        createTableWithDisplayProperties("ns", "tbl", external, withLocation)
+
+        val information = sql(s"SHOW TABLE EXTENDED IN $catalog.ns LIKE 'tbl'")
+          .head().getString(3)
+        val tableType = if (external) "EXTERNAL" else "MANAGED"
+        val locationRow = if (withLocation) "Location: file:/tmp/display-properties\n" else ""
+        val properties =
+          "[catalog-label=catalog-value, password=*********(redacted), persisted=stored]"
+        assert(information ===
+          s"""Catalog: $catalog
+             |Namespace: ns
+             |Table: tbl
+             |Type: $tableType
+             |Comment: table comment
+             |${locationRow}Provider: _
+             |Owner: ${Utils.getCurrentUserName()}
+             |Table Properties: $properties
+             |Schema: root
+             | |-- id: long (nullable = true)
+             |
+             |""".stripMargin)
+      }
+  }
+
   test("show table extended omits empty table properties") {
     withNamespaceAndTable("ns", "tbl") { t =>
       sql(s"CREATE TABLE $t (id bigint) $defaultUsing")
@@ -70,6 +107,34 @@ class ShowTablesSuite extends command.ShowTablesSuiteBase with CommandSuiteBase 
         .collect()(0)(3).toString
 
       assert(!information.split("\n").exists(_.startsWith("Table Properties")))
+    }
+  }
+
+  test("show table extended as json returns relation catalog table and view types") {
+    val relationCatalog = "show_table_extended_json_relation_catalog"
+    withSQLConf(s"spark.sql.catalog.$relationCatalog" ->
+        classOf[InMemoryRelationCatalog].getName) {
+      withNamespaceAndTable("ns", "tbl", relationCatalog) { t =>
+        sql(s"CREATE TABLE $t (id INT) $defaultUsing")
+        withView(s"$relationCatalog.ns.vw") {
+          sql(s"CREATE VIEW $relationCatalog.ns.vw AS SELECT 1 AS id")
+
+          val jsonStr = sql(
+            s"SHOW TABLE EXTENDED IN $relationCatalog.ns LIKE '*' AS JSON")
+            .collect()(0).getString(0)
+          val tables = (parse(jsonStr) \ "tables").asInstanceOf[JArray].arr
+          def entry(name: String): JValue = {
+            tables.find(e => (e \ "name").extract[String] == name)
+              .getOrElse(fail(s"Missing $name in SHOW TABLE EXTENDED AS JSON: $tables"))
+          }
+
+          assert((entry("tbl") \ "type").extract[String] ===
+            TableSummary.FOREIGN_TABLE_TYPE)
+          assert((entry("vw") \ "type").extract[String] ===
+            TableSummary.VIEW_TABLE_TYPE)
+          assert(tables.map(e => (e \ "name").extract[String]).toSet === Set("tbl", "vw"))
+        }
+      }
     }
   }
 

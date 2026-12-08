@@ -24,17 +24,22 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.autocdc.{
+  AutoCdcReservedNames,
   ColumnSelection,
+  Scd1BatchProcessor,
+  ScdType,
   UnqualifiedColumnName
 }
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.LongType
 
 /**
  * Tests covering AutoCDC's interaction with non-key schema evolution across pipeline runs. The
  * suite documents the supported additive cases (new top-level columns, new nested fields in
- * array-of-struct, broadening / narrowing column selection) and the cases that fail loudly
- * today (subtractive nested evolution, type-incompatible changes, case-only renames).
+ * array-of-struct, broadening / narrowing column selection, and -- under case-insensitive
+ * resolution -- a source column differing from an existing one only in case) and the cases that
+ * fail loudly today (subtractive nested evolution, type-incompatible changes).
  *
  * These behaviors are largely inherited from the lower layers (`SchemaMergingUtils` for
  * schema merge, the v2 writer's column-resolution layer for nested-field handling) rather
@@ -46,15 +51,85 @@ class AutoCdcScd1SchemaEvolutionSuite
     with SharedSparkSession
     with AutoCdcGraphExecutionTestMixin {
 
-  test("a nullable non-key column merges correctly with mixed NULL and non-NULL values") {
-    val session = spark
-    import session.implicits._
+  import testImplicits._
 
+  test("legacy SCD1 CDC metadata schema evolves to include the version map") {
+    val targetName = s"$catalog.$namespace.target"
+    val auxiliaryName = auxTableNameFor("target")
+    val cdcMetadataCol = AutoCdcReservedNames.cdcMetadataColName
+    val deleteSequence = Scd1BatchProcessor.cdcDeleteSequenceFieldName
+    val upsertSequence = Scd1BatchProcessor.cdcUpsertSequenceFieldName
+    val legacyMetadataDdl =
+      s"$cdcMetadataCol STRUCT<$deleteSequence:BIGINT,$upsertSequence:BIGINT> NOT NULL"
+
+    spark.sql(
+      s"CREATE TABLE $targetName " +
+      s"(id INT NOT NULL, name STRING, version BIGINT NOT NULL, $legacyMetadataDdl)"
+    )
+    spark.sql(
+      s"""CREATE TABLE $auxiliaryName (id INT NOT NULL, $legacyMetadataDdl) """ +
+      s"""TBLPROPERTIES (""" +
+      s"""'${AutoCdcAuxiliaryTable.scdTypePropertyKey}' = '${ScdType.Type1.label}', """ +
+      s"""'${AutoCdcAuxiliaryTable.keyColumnNamesProperty}' = '["id"]')"""
+    )
+
+    spark.sql(
+      s"INSERT INTO $targetName VALUES " +
+      s"(1, 'alice', CAST(5 AS BIGINT), " +
+      s"named_struct('$deleteSequence', CAST(NULL AS BIGINT), " +
+      s"'$upsertSequence', CAST(5 AS BIGINT))), " +
+      s"(3, 'carol', CAST(5 AS BIGINT), " +
+      s"named_struct('$deleteSequence', CAST(NULL AS BIGINT), " +
+      s"'$upsertSequence', CAST(5 AS BIGINT)))"
+    )
+    spark.sql(
+      s"INSERT INTO $auxiliaryName VALUES " +
+      s"(2, named_struct('$deleteSequence', CAST(5 AS BIGINT), " +
+      s"'$upsertSequence', CAST(NULL AS BIGINT))), " +
+      s"(4, named_struct('$deleteSequence', CAST(5 AS BIGINT), " +
+      s"'$upsertSequence', CAST(NULL AS BIGINT)))"
+    )
+
+    val stream = MemoryStream[(Int, String, Long)]
+    // Update one legacy target row and one legacy tombstone. The other rows remain untouched,
+    // demonstrating that both rewritten and existing metadata values acquire a null version map.
+    stream.addData((1, "alicia", 6L), (2, "ignored-delete-value", 6L))
+    runPipeline(singleAutoCdcFlowPipeline(
+      flowName = "auto_cdc_flow",
+      target = "target",
+      sourceDf = stream.toDF().toDF("id", "name", "version"),
+      keys = Seq("id"),
+      sequencing = functions.col("version"),
+      deleteCondition = Some(functions.col("id") === 2)))
+
+    val expectedMetadataSchema = Scd1BatchProcessor.cdcMetadataColSchema(LongType)
+    assert(
+      spark.table(targetName).schema(cdcMetadataCol).dataType ===
+        expectedMetadataSchema.asNullable)
+    assert(
+      spark.table(auxiliaryName).schema(cdcMetadataCol).dataType === expectedMetadataSchema)
+    checkAnswer(
+      spark.table(targetName),
+      Seq(
+        Row(1, "alicia", 6L, cdcMeta(None, Some(6L))),
+        Row(3, "carol", 5L, cdcMeta(None, Some(5L)))
+      )
+    )
+    checkAnswer(
+      spark.table(auxiliaryName),
+      Seq(
+        Row(2, cdcMeta(Some(6L), None)),
+        Row(4, cdcMeta(Some(5L), None))
+      )
+    )
+  }
+
+  test("a nullable non-key column merges correctly with mixed NULL and non-NULL values") {
     // Single MemoryStream with `email` as nullable from the start. Run #1 emits a row with
     // a NULL email; run #2 emits an upsert with a non-NULL email.
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
-      s"(id INT NOT NULL, name STRING, email STRING, version BIGINT NOT NULL, $cdcMetadataDdl)"
+      s"(id INT NOT NULL, name STRING, email STRING, version BIGINT NOT NULL, $scd1MetadataDdl)"
     )
 
     val stream = MemoryStream[(Int, String, Option[String], Long)]
@@ -85,15 +160,12 @@ class AutoCdcScd1SchemaEvolutionSuite
 
   test("widening a non-key column's type between runs fails with " +
     "CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE") {
-    val session = spark
-    import session.implicits._
-
     // Changing a non-key column's type between pipeline runs is rejected by
     // `SchemaMergingUtils` with CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE even when the new type
     // is strictly wider. Users must full-refresh the target to change column types.
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
-      s"(id INT NOT NULL, age INT, version BIGINT NOT NULL, $cdcMetadataDdl)"
+      s"(id INT NOT NULL, age INT, version BIGINT NOT NULL, $scd1MetadataDdl)"
     )
 
     val stream1 = MemoryStream[(Int, Int, Long)]
@@ -129,15 +201,12 @@ class AutoCdcScd1SchemaEvolutionSuite
 
   test("narrowing a non-key column's type between runs fails with " +
     "CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE") {
-    val session = spark
-    import session.implicits._
-
     // Mirror image of the widening test above: changing a non-key column's type between
     // pipeline runs is rejected by SchemaMergingUtils with CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE
     // even when the new type is strictly narrower.
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
-      s"(id INT NOT NULL, payload BIGINT, version BIGINT NOT NULL, $cdcMetadataDdl)"
+      s"(id INT NOT NULL, payload BIGINT, version BIGINT NOT NULL, $scd1MetadataDdl)"
     )
 
     val stream1 = MemoryStream[(Int, Long, Long)]
@@ -174,12 +243,9 @@ class AutoCdcScd1SchemaEvolutionSuite
 
   test("a new top-level nullable column appearing in the source DF between runs is " +
     "added to the target") {
-    val session = spark
-    import session.implicits._
-
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
-      s"(id INT NOT NULL, name STRING, version BIGINT NOT NULL, $cdcMetadataDdl)"
+      s"(id INT NOT NULL, name STRING, version BIGINT NOT NULL, $scd1MetadataDdl)"
     )
 
     // Single MemoryStream of (id, name, email, version) shared across runs so the streaming
@@ -221,11 +287,55 @@ class AutoCdcScd1SchemaEvolutionSuite
     )
   }
 
+  test("additive target-column evolution leaves the SCD1 auxiliary table schema unchanged") {
+    spark.sql(
+      s"CREATE TABLE $catalog.$namespace.target " +
+      s"(id INT NOT NULL, version BIGINT NOT NULL, $scd1MetadataDdl)"
+    )
+
+    // Shared (id, name, version) stream so the streaming checkpoint resumes cleanly across
+    // runs; run #1 projects away `name` (target starts at (id, version)), run #2 keeps it so
+    // the target additively gains `name`.
+    val stream = MemoryStream[(Int, String, Long)]
+    def buildCtx(includeName: Boolean): TestGraphRegistrationContext = {
+      val sourceDf = stream.toDF().toDF("id", "name", "version")
+      val projectedDf = if (includeName) sourceDf else sourceDf.drop("name")
+      singleAutoCdcFlowPipeline(
+        flowName = "auto_cdc_flow",
+        target = "target",
+        sourceDf = projectedDf,
+        keys = Seq("id"),
+        sequencing = functions.col("version"))
+    }
+
+    val expectedAuxSchema = Seq("id", AutoCdcReservedNames.cdcMetadataColName)
+
+    // Run #1: target is (id, version); aux is (id, _cdc_metadata).
+    stream.addData((1, "ignored", 1L))
+    runPipeline(buildCtx(includeName = false))
+    assert(
+      spark.table(auxTableNameFor("target")).schema.fieldNames.toSeq == expectedAuxSchema,
+      "auxiliary schema after run #1 should be the keys plus the CDC metadata column"
+    )
+
+    // Run #2: `name` is added to the target but the auxiliary schema must remain unchanged, since
+    // the SCD keys remain unchanged. For SCD1, the auxiliary table only contains key and CDC
+    // metadata columns.
+    stream.addData((2, "bob", 2L))
+    runPipeline(buildCtx(includeName = true))
+
+    checkAnswer(
+      spark.table(s"$catalog.$namespace.target"),
+      Seq(
+        Row(1, 1L, cdcMeta(None, Some(1L)), null),
+        Row(2, 2L, cdcMeta(None, Some(2L)), "bob")
+      )
+    )
+    assert(spark.table(auxTableNameFor("target")).schema.fieldNames.toSeq == expectedAuxSchema)
+  }
+
   test("broadening the column selection between runs adds the newly-included column to " +
     "the target") {
-    val session = spark
-    import session.implicits._
-
     // Source DF schema is fixed at (id, name, email, version) across both runs. Only the
     // `columnSelection` knob differs: run #1 includes (id, name, version); run #2 selects
     // None (= all source columns). mergeSchemas adds `email` to the target via the same
@@ -233,7 +343,7 @@ class AutoCdcScd1SchemaEvolutionSuite
     // [[ColumnSelection]] knob rather than the source DF's own schema.
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
-      s"(id INT NOT NULL, name STRING, version BIGINT NOT NULL, $cdcMetadataDdl)"
+      s"(id INT NOT NULL, name STRING, version BIGINT NOT NULL, $scd1MetadataDdl)"
     )
 
     val stream = MemoryStream[(Int, String, String, Long)]
@@ -271,15 +381,12 @@ class AutoCdcScd1SchemaEvolutionSuite
 
   test("narrowing the column selection between runs preserves the dropped column on " +
     "existing rows and leaves it NULL on new rows") {
-    val session = spark
-    import session.implicits._
-
     // Validates the additive-only column-selection contract on the narrowing side:
     // tightening `columnSelection` between runs leaves the dropped column in place at the
     // schema level (SDP's `SchemaMergingUtils.mergeSchemas` is a union, never a subtraction).
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
-      s"(id INT NOT NULL, name STRING, email STRING, version BIGINT NOT NULL, $cdcMetadataDdl)"
+      s"(id INT NOT NULL, name STRING, email STRING, version BIGINT NOT NULL, $scd1MetadataDdl)"
     )
 
     val stream = MemoryStream[(Int, String, String, Long)]
@@ -318,16 +425,13 @@ class AutoCdcScd1SchemaEvolutionSuite
 
   test("a top-level column dropped from the source DF between runs is preserved on " +
     "existing rows and left NULL on new rows") {
-    val session = spark
-    import session.implicits._
-
     // Symmetric to the new-source-column case (which exercises the source DF *gaining* a
     // column). Validates that the additive-only column-selection contract holds when the
     // narrowing is driven by the source DF's own schema shrinking, rather than by a
     // tightening [[ChangeArgs.columnSelection]].
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
-      s"(id INT NOT NULL, name STRING, version BIGINT NOT NULL, $cdcMetadataDdl)"
+      s"(id INT NOT NULL, name STRING, version BIGINT NOT NULL, $scd1MetadataDdl)"
     )
 
     // Same `MemoryStream[(Int, String, Option[String], Long)]` shape across runs; runs
@@ -369,9 +473,6 @@ class AutoCdcScd1SchemaEvolutionSuite
   }
 
   test("dropping a nested struct field between runs fails with INCOMPATIBLE_DATA_FOR_TABLE") {
-    val session = spark
-    import session.implicits._
-
     // The v2 writer's column-resolution layer requires every nested target field to be
     // present in the microbatch DF. When run #2's source projection drops `b.c`, the merge
     // fails with INCOMPATIBLE_DATA_FOR_TABLE.CANNOT_FIND_DATA. Users who want to drop a
@@ -379,7 +480,7 @@ class AutoCdcScd1SchemaEvolutionSuite
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
       s"(key INT NOT NULL, version BIGINT NOT NULL, " +
-      s"value STRUCT<a:INT,b:STRUCT<c:INT,d:INT>>, $cdcMetadataDdl)"
+      s"value STRUCT<a:INT,b:STRUCT<c:INT,d:INT>>, $scd1MetadataDdl)"
     )
 
     // Stream is (key, version, a, b_c, b_d). Each run reshapes into different `value`
@@ -428,13 +529,10 @@ class AutoCdcScd1SchemaEvolutionSuite
 
   test("a new field added inside an array<struct> element between runs is added to the " +
     "target") {
-    val session = spark
-    import session.implicits._
-
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
       s"(key INT NOT NULL, version BIGINT NOT NULL, " +
-      s"vals ARRAY<STRUCT<a:INT,b:STRUCT<c:INT>>>, $cdcMetadataDdl)"
+      s"vals ARRAY<STRUCT<a:INT,b:STRUCT<c:INT>>>, $scd1MetadataDdl)"
     )
 
     val stream = MemoryStream[(Int, Long, Int, Int, Int)]
@@ -482,9 +580,6 @@ class AutoCdcScd1SchemaEvolutionSuite
 
   test("dropping a field inside an array<struct> element between runs fails with " +
     "INCOMPATIBLE_DATA_FOR_TABLE") {
-    val session = spark
-    import session.implicits._
-
     // Symmetric to the nested-struct case, but for `array<struct>`. The v2 writer rejects
     // the merge because it cannot find data for the target's `vals.element.b.d` column
     // when run #2's projection drops `d` from the element struct. Users must full-refresh
@@ -492,7 +587,7 @@ class AutoCdcScd1SchemaEvolutionSuite
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
       s"(key INT NOT NULL, version BIGINT NOT NULL, " +
-      s"vals ARRAY<STRUCT<a:INT,b:STRUCT<c:INT,d:INT>>>, $cdcMetadataDdl)"
+      s"vals ARRAY<STRUCT<a:INT,b:STRUCT<c:INT,d:INT>>>, $scd1MetadataDdl)"
     )
 
     val stream = MemoryStream[(Int, Long, Int, Int, Int)]
@@ -534,28 +629,24 @@ class AutoCdcScd1SchemaEvolutionSuite
     )
   }
 
-  test("a source DF column whose name differs from the target only by case fails with " +
-    "AMBIGUOUS_REFERENCE under case-insensitive resolution") {
-    val session = spark
-    import session.implicits._
-
-    // `DatasetManager`'s schema-merge compares the existing target schema and the flow's
-    // output schema *case-sensitively*: `SchemaMergingUtils.mergeSchemas` calls
-    // `StructType.merge` without forwarding the session-level case-sensitivity. When the
-    // target has `value` and the source DF emits `Value`, the merged schema ends up with
-    // both as separate columns. Reference resolution downstream is case-insensitive
-    // (Spark's default), so the MERGE plan trips on the duplicate and reports
-    // AMBIGUOUS_REFERENCE.
+  test("a source DF column whose name differs from the target only by case is folded onto the " +
+    "existing column under case-insensitive resolution") {
+    // Under case-insensitive resolution (Spark's default), a target `value` and a source `Value`
+    // are the same column. Schema evolution honors that by threading case-sensitivity into
+    // `SchemaMergingUtils.mergeSchemas`: the merge maps `Value` onto the existing `value`, so
+    // `diffSchemas` has no case-only difference left to process. No second column is added, and
+    // the write succeeds. (Before SPARK-58517 the merge ran case-sensitively regardless of the
+    // session and added a duplicate `Value` column, after which the case-insensitive MERGE plan
+    // tripped on the ambiguous reference.)
     withSQLConf(SQLConf.CASE_SENSITIVE.key -> "false") {
       spark.sql(
         s"CREATE TABLE $catalog.$namespace.target " +
-        s"(key INT NOT NULL, version BIGINT NOT NULL, value STRING, $cdcMetadataDdl)"
+        s"(key INT NOT NULL, version BIGINT NOT NULL, value STRING, $scd1MetadataDdl)"
       )
 
       val stream = MemoryStream[(Int, Long, String)]
       stream.addData((1, 1L, "alice"))
-      // Source DF emits `Value` (capital), differing only in case from the target's
-      // `value` column.
+      // Source DF emits `Value` (capital), differing only in case from the target's `value` column.
       val df = stream.toDF().toDF("key", "version", "Value")
       val ctx = singleAutoCdcFlowPipeline(
         flowName = "auto_cdc_flow",
@@ -564,40 +655,31 @@ class AutoCdcScd1SchemaEvolutionSuite
         keys = Seq("key"),
         sequencing = functions.col("version"))
 
-      val ex = intercept[RuntimeException] { runPipeline(ctx) }
-      // The exact `name` and `referenceNames` parameters depend on internal merge-plan
-      // synthesis; the condition match is the meaningful invariant for this test.
-      checkErrorInPipelineFailure(
-        failure = ex,
-        condition = "AMBIGUOUS_REFERENCE",
-        parameters = Map(
-          "name" -> ".*",
-          "referenceNames" -> ".*"
-        ),
-        matchPVals = true,
-        queryContext = Array(
-          ExpectedContext(
-            fragment = s"`$catalog`.`$namespace`.`target`.`Value`",
-            start = 0,
-            stop = 27
-          )
-        )
+      runPipeline(ctx)
+
+      // The target schema is unchanged (still a single `value` column, original case), and the
+      // row lands with the emitted value folded into it.
+      assert(
+        spark.table(s"$catalog.$namespace.target").schema.fieldNames.toSeq ===
+          Seq("key", "version", "value", AutoCdcReservedNames.cdcMetadataColName),
+        "the target should keep its single `value` column, not gain a `Value` column"
+      )
+      checkAnswer(
+        spark.table(s"$catalog.$namespace.target"),
+        Seq(Row(1, 1L, "alice", cdcMeta(None, Some(1L))))
       )
     }
   }
 
   test("extra columns on the target that the AutoCDC flow does not emit are preserved " +
     "across the merge") {
-    val session = spark
-    import session.implicits._
-
     // The target is wider than the AutoCDC flow's source DF: column `extra` is present on
     // the target but never produced by the flow. AutoCDC must tolerate the extra target
     // column -- pre-existing rows keep their `extra` value, and newly-inserted rows
     // resolve `extra` to NULL.
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
-      s"(id INT NOT NULL, name STRING, version BIGINT NOT NULL, extra INT, $cdcMetadataDdl)"
+      s"(id INT NOT NULL, name STRING, version BIGINT NOT NULL, extra INT, $scd1MetadataDdl)"
     )
     insertPreloadedRow(
       s"$catalog.$namespace.target",
@@ -625,15 +707,12 @@ class AutoCdcScd1SchemaEvolutionSuite
 
   test("changing a non-key column type from TIMESTAMP to STRING between runs fails with " +
     "CANNOT_MERGE_INCOMPATIBLE_DATA_TYPE") {
-    val session = spark
-    import session.implicits._
-
     // `mergeSchemas` rejects an incompatible type change between TIMESTAMP and STRING.
     // Captured alongside the type-widening / type-narrowing tests; users must full-refresh
     // the target to change a column's type.
     spark.sql(
       s"CREATE TABLE $catalog.$namespace.target " +
-      s"(key INT NOT NULL, version BIGINT NOT NULL, value TIMESTAMP, $cdcMetadataDdl)"
+      s"(key INT NOT NULL, version BIGINT NOT NULL, value TIMESTAMP, $scd1MetadataDdl)"
     )
 
     val stream1 = MemoryStream[(Int, Long, Timestamp)]

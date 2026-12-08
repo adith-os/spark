@@ -34,7 +34,7 @@ import org.apache.spark.sql.catalyst.util.{ArrayBasedMapData, CollationFactory, 
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{ArrayType, StructType, _}
 import org.apache.spark.unsafe.hash.Murmur3_x86_32
-import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
+import org.apache.spark.unsafe.types.{CalendarInterval, TimestampNanosVal, UTF8String}
 import org.apache.spark.util.ArrayImplicits._
 
 class HashExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
@@ -90,6 +90,53 @@ class HashExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       2180413220L)
     checkEvaluation(Crc32(Literal.create(null, BinaryType)), null)
     checkConsistencyBetweenInterpretedAndCodegen(Crc32, BinaryType)
+  }
+
+  test("xxh3_64 and xxh3_128") {
+    // Concrete values match the reference implementation; XXH3Suite covers the full vector set.
+    checkEvaluation(Xxh364(Literal("Spark".getBytes(StandardCharsets.UTF_8))), 80997306238743657L)
+    checkEvaluation(Xxh3128(Literal("Spark".getBytes(StandardCharsets.UTF_8))),
+      "7d57dd84c60c86ca1f4e82ab91a12b5e")
+    checkEvaluation(Xxh364(Literal.create(null, BinaryType)), null)
+    checkEvaluation(Xxh3128(Literal.create(null, BinaryType)), null)
+    checkConsistencyBetweenInterpretedAndCodegen(Xxh364, BinaryType)
+    checkConsistencyBetweenInterpretedAndCodegen(Xxh3128, BinaryType)
+  }
+
+  test("SPARK-61770: farm_fingerprint") {
+    def fp(s: String): Expression = FarmFingerprint(Literal(s.getBytes(StandardCharsets.UTF_8)))
+    // Published BigQuery FARM_FINGERPRINT outputs, which pin cross-system compatibility.
+    checkEvaluation(fp("1footrue"), -1541654101129638711L)
+    checkEvaluation(fp("2applefalse"), 2794438866806483259L)
+    checkEvaluation(fp("3true"), -4880158226897771312L)
+    // Fingerprint64 length branches: 0, 1-3, 4-7, 8-16 (vectors above), 17-32, 33-64, > 64 bytes.
+    checkEvaluation(fp(""), -7286425919675154353L)
+    checkEvaluation(fp("a"), -5528939962900187677L)
+    checkEvaluation(fp("ab"), -6157143815960550114L)
+    checkEvaluation(fp("abc"), 2640714258260161385L)
+    checkEvaluation(fp("Spark"), -2743780590904673122L)
+    checkEvaluation(fp("abcdefghijklmnopqrstu"), -7134631463417682838L)
+    checkEvaluation(fp("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ"), -194909966897934073L)
+    checkEvaluation(
+      fp("The quick brown fox jumps over the lazy dog. " +
+        "The quick brown fox jumps over the lazy dog."),
+      8965812338493689749L)
+    // Exact boundaries between the length branches, and two full 64-byte blocks.
+    Seq(
+      16 -> 1080060857502750420L, 17 -> -4920561954712641764L,
+      32 -> 1917831512995979081L, 33 -> -1696327906013916594L,
+      64 -> -755192159902184373L, 65 -> -4133415862504178242L,
+      128 -> 2037963038260878803L
+    ).foreach { case (len, expected) =>
+      checkEvaluation(FarmFingerprint(Literal(Array.tabulate[Byte](len)(_.toByte))), expected)
+    }
+    // Multi-byte UTF-8 input: the encoding of the two-character CJK string U+6570 U+636E.
+    checkEvaluation(
+      FarmFingerprint(Literal(Array[Byte](-26, -107, -80, -26, -115, -82))),
+      -7555523796863189993L)
+    checkEvaluation(FarmFingerprint(Literal(Array[Byte](1, 2, 3, 4, 5, 6))), 8673355959317488908L)
+    checkEvaluation(FarmFingerprint(Literal.create(null, BinaryType)), null)
+    checkConsistencyBetweenInterpretedAndCodegen(FarmFingerprint, BinaryType)
   }
 
   def checkHiveHash(input: Any, dataType: DataType, expected: Long): Unit = {
@@ -939,6 +986,34 @@ class HashExpressionsSuite extends SparkFunSuite with ExpressionEvalHelper {
       // Both fields contribute to the hash (guards against a dropped epochMicros/nanos field).
       assert(hash(a) !== hash(diffNanos))
       assert(hash(a) !== hash(diffMicros))
+    }
+  }
+
+  test("SPARK-58236: CalendarInterval hash folds all fields and agrees across codegen") {
+    def lit(months: Int, days: Int, micros: Long): Literal =
+      Literal.create(new CalendarInterval(months, days, micros), CalendarIntervalType)
+
+    // Murmur3Hash and XxHash64 treat months, days and microseconds as independent fields, so
+    // changing any one of them changes the hash. HiveHash mirrors Hive's day-time interval
+    // instead, dropping months and folding days into microseconds, so it joins only the
+    // interpreted-vs-codegen check below.
+    val base = lit(1, 5, 7L)
+    Seq[Expression => Any](
+      e => Murmur3Hash(Seq(e), 42).eval(),
+      e => XxHash64(Seq(e), 42L).eval()).foreach { hash =>
+      assert(hash(base) === hash(lit(1, 5, 7L)))
+      assert(hash(base) !== hash(lit(2, 5, 7L))) // months
+      assert(hash(base) !== hash(lit(1, 6, 7L))) // days
+      assert(hash(base) !== hash(lit(1, 5, 8L))) // microseconds
+    }
+
+    // The interpreted and codegen paths must agree, above all when days is the only non-zero
+    // field. checkEvaluation runs both and asserts they match, catching a codegen path that
+    // omits days.
+    Seq(lit(0, 5, 0L), lit(0, -5, 0L), lit(3, 5, 0L), lit(1, 5, 7L)).foreach { interval =>
+      checkEvaluation(Murmur3Hash(Seq(interval), 42), Murmur3Hash(Seq(interval), 42).eval())
+      checkEvaluation(XxHash64(Seq(interval), 42L), XxHash64(Seq(interval), 42L).eval())
+      checkEvaluation(HiveHash(Seq(interval)), HiveHash(Seq(interval)).eval())
     }
   }
 

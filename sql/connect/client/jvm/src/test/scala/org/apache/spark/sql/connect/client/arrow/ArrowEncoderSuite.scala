@@ -16,10 +16,10 @@
  */
 package org.apache.spark.sql.connect.client.arrow
 
-import java.io.File
+import java.io.{ByteArrayOutputStream, File}
 import java.math.BigInteger
 import java.net.URLClassLoader
-import java.time.{Duration, Period, ZoneOffset}
+import java.time.{Duration, LocalTime, Period, ZoneOffset}
 import java.time.temporal.ChronoUnit
 import java.util
 import java.util.{Collections, Objects}
@@ -32,14 +32,15 @@ import scala.reflect.classTag
 import scala.reflect.runtime.{universe => ru}
 
 import org.apache.arrow.memory.{BufferAllocator, RootAllocator}
-import org.apache.arrow.vector.VarBinaryVector
+import org.apache.arrow.vector.{BaseVariableWidthViewVector, FieldVector, VarBinaryVector, VectorSchemaRoot, ViewVarBinaryVector, ViewVarCharVector}
+import org.apache.arrow.vector.ipc.ArrowStreamWriter
 
 import org.apache.spark.{SparkRuntimeException, SparkUnsupportedOperationException}
 import org.apache.spark.sql.{Encoders, Row}
 import org.apache.spark.sql.catalyst.{DefinedByConstructorParams, JavaTypeInference, ScalaReflection}
 import org.apache.spark.sql.catalyst.encoders.{AgnosticEncoder, Codec, OuterScopes}
 import org.apache.spark.sql.catalyst.encoders.AgnosticEncoders.{agnosticEncoderFor, BinaryEncoder, BoxedBooleanEncoder, BoxedByteEncoder, BoxedDoubleEncoder, BoxedFloatEncoder, BoxedIntEncoder, BoxedLongEncoder, BoxedShortEncoder, CalendarIntervalEncoder, DateEncoder, DayTimeIntervalEncoder, EncoderField, InstantEncoder, IterableEncoder, JavaDecimalEncoder, LocalDateEncoder, LocalDateTimeEncoder, NullEncoder, PrimitiveBooleanEncoder, PrimitiveByteEncoder, PrimitiveDoubleEncoder, PrimitiveFloatEncoder, PrimitiveIntEncoder, PrimitiveLongEncoder, PrimitiveShortEncoder, RowEncoder, ScalaDecimalEncoder, StringEncoder, TimestampEncoder, TransformingEncoder, UDTEncoder, YearMonthIntervalEncoder}
-import org.apache.spark.sql.catalyst.encoders.RowEncoder.{encoderFor => toRowEncoder}
+import org.apache.spark.sql.catalyst.encoders.RowEncoder.{encoderFor => toRowEncoder, encoderForResultSchema => toResultRowEncoder}
 import org.apache.spark.sql.catalyst.util.{DateFormatter, TimestampFormatter}
 import org.apache.spark.sql.catalyst.util.DateTimeConstants.MICROS_PER_SECOND
 import org.apache.spark.sql.catalyst.util.IntervalStringStyles.ANSI_STYLE
@@ -47,7 +48,7 @@ import org.apache.spark.sql.catalyst.util.SparkDateTimeUtils._
 import org.apache.spark.sql.catalyst.util.SparkIntervalUtils._
 import org.apache.spark.sql.connect.client.arrow.FooEnum.FooEnum
 import org.apache.spark.sql.connect.test.ConnectFunSuite
-import org.apache.spark.sql.types.{ArrayType, DataType, DayTimeIntervalType, Decimal, DecimalType, Geography, Geometry, IntegerType, Metadata, SQLUserDefinedType, StringType, StructType, UserDefinedType, YearMonthIntervalType}
+import org.apache.spark.sql.types.{ArrayType, CharType, DataType, DayTimeIntervalType, Decimal, DecimalType, Geography, Geometry, IntegerType, Metadata, SQLUserDefinedType, StringType, StructType, TimeType, UserDefinedType, VarcharType, YearMonthIntervalType}
 import org.apache.spark.sql.util.CloseableIterator
 import org.apache.spark.unsafe.types.VariantVal
 import org.apache.spark.util.{MaybeNull, SparkStringUtils}
@@ -257,6 +258,97 @@ class ArrowEncoderSuite extends ConnectFunSuite {
       assert(iterator.isEmpty)
       assert(allocator.getAllocatedMemory == 0)
     }
+  }
+
+  test("deserializing string and binary view vectors") {
+    // The client never produces view-encoded batches itself, but it can receive them, so the
+    // readers must handle them. Mix short (inline, <= 12 bytes) and long (stored in a data
+    // buffer) values to exercise both view-storage paths.
+    val values = Seq("a", "a-string-longer-than-twelve-bytes", null)
+
+    def serializeViewVector(vector: BaseVariableWidthViewVector): Array[Byte] = {
+      vector.allocateNew()
+      values.zipWithIndex.foreach {
+        case (null, i) => vector.setNull(i)
+        case (s, i) =>
+          val bytes = s.getBytes("utf8")
+          vector.setSafe(i, bytes, 0, bytes.length)
+      }
+      vector.setValueCount(values.size)
+      val root = new VectorSchemaRoot(Collections.singletonList[FieldVector](vector))
+      try {
+        val out = new ByteArrayOutputStream()
+        val writer = new ArrowStreamWriter(root, null, out)
+        writer.start()
+        writer.writeBatch()
+        writer.end()
+        out.toByteArray
+      } finally {
+        root.close()
+      }
+    }
+
+    withAllocator { allocator =>
+      val strings = ArrowDeserializers.deserializeFromArrow(
+        Iterator.single(serializeViewVector(new ViewVarCharVector("s", allocator))),
+        StringEncoder,
+        allocator,
+        timeZoneId = "UTC")
+      compareIterators(values.iterator, strings)
+      strings.close()
+
+      val binaries = ArrowDeserializers.deserializeFromArrow(
+        Iterator.single(serializeViewVector(new ViewVarBinaryVector("b", allocator))),
+        BinaryEncoder,
+        allocator,
+        timeZoneId = "UTC")
+      compareIterators(
+        values.iterator.map(Option(_).map(_.getBytes("utf8").toSeq)),
+        binaries.map(Option(_).map(_.toSeq)))
+      binaries.close()
+    }
+  }
+
+  test("SPARK-58794, SPARK-59276: char/varchar round trip") {
+    // The client cannot see the server's charVarchar configuration, so a result schema carrying
+    // CHAR/VARCHAR must be decodable regardless of the local one. Values are padded and length
+    // checked by the server, so the client passes them through unchanged.
+    val encoder = toResultRowEncoder(
+      new StructType()
+        .add("c", CharType(4, "UTF8_LCASE"))
+        .add("v", VarcharType(6, "UNICODE_CI"))
+        .add("s", new StructType().add("c", CharType(4)))
+        .add("a", ArrayType(VarcharType(6))))
+    roundTripAndCheckIdentical(encoder) { () =>
+      val maybeNull = MaybeNull(7)
+      Iterator.tabulate(101) { i =>
+        Row(
+          maybeNull("ab  "),
+          maybeNull("cd"),
+          maybeNull(Row("ef  ")),
+          maybeNull(mutable.ArraySeq.make[String](Array("gh"))))
+      }
+    }
+  }
+
+  test("SPARK-60346: TIME(p) round trip keeps the precision") {
+    val nanos = localTimeToNanos(LocalTime.parse("12:00:00.123456789"))
+    (TimeType.MIN_PRECISION to TimeType.MAX_PRECISION).foreach { p =>
+      val schema = new StructType().add("t", TimeType(p)).add("a", ArrayType(TimeType(p)))
+      val encoder = toResultRowEncoder(schema)
+      assert(encoder.schema === schema)
+      val time = nanosToLocalTime(truncateTimeToPrecision(nanos, p))
+      roundTripAndCheckIdentical(encoder) { () =>
+        Iterator.single(Row(time, mutable.ArraySeq.make(Array(time))))
+      }
+    }
+  }
+
+  test("SPARK-59276: local data physical schema does not unwrap UDTs") {
+    val schema = new StructType().add("udt", new UDTNotSupported)
+    val physicalSchema =
+      DataType.replaceCharVarcharWithCollationPreservingString(schema).asInstanceOf[StructType]
+    assert(physicalSchema === schema)
   }
 
   test("single batch") {
@@ -1098,7 +1190,7 @@ class ArrowEncoderSuite extends ConnectFunSuite {
     .test(PrimitiveLongEncoder, _.toLong)
     .test(scalaDecimalEncoder(13, 4), identity)
     .test(StringEncoder, _.toString())
-  UpCastTestCase(scalaDecimalEncoder(19), BigDecimal(_))
+  UpCastTestCase(scalaDecimalEncoder(18), BigDecimal(_))
     .test(PrimitiveLongEncoder, _.toLong)
     .test(scalaDecimalEncoder(23, 1), identity)
     .test(StringEncoder, _.toString())
@@ -1130,6 +1222,37 @@ class ArrowEncoderSuite extends ConnectFunSuite {
           DayTimeIntervalType.DEFAULT.startField,
           DayTimeIntervalType.DEFAULT.endField)
       })
+
+  for (micros <- Seq(Long.MinValue, Long.MaxValue, -1L, 0L, 1L, 10000000000000000L)) {
+    test(s"day-time intervals retain full microsecond range: $micros") {
+      val duration = Duration.of(micros, ChronoUnit.MICROS)
+      val values = Seq(duration, null, Duration.ZERO)
+      val result = roundTrip(DayTimeIntervalEncoder, values.iterator)
+      try {
+        assert(result.toSeq == values)
+      } finally {
+        result.close()
+      }
+      val strings =
+        roundTripWithDifferentIOEncoders(DayTimeIntervalEncoder, StringEncoder, values.iterator)
+      try {
+        assert(strings.toSeq == values.map { value =>
+          if (value == null) {
+            null
+          } else {
+            toDayTimeIntervalString(
+              durationToMicros(value),
+              ANSI_STYLE,
+              DayTimeIntervalType.DEFAULT.startField,
+              DayTimeIntervalType.DEFAULT.endField)
+          }
+        })
+      } finally {
+        strings.close()
+      }
+    }
+  }
+
   UpCastTestCase(YearMonthIntervalEncoder, i => Period.ofMonths(i))
     .test(
       StringEncoder,
